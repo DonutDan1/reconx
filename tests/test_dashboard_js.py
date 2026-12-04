@@ -200,5 +200,55 @@ class TestServeLifecycle(unittest.TestCase):
         self.assertIn("nothing to stop", proc.stdout)
 
 
+
+class TestOverviewMatchesWorkflow(unittest.TestCase):
+    """Overview and Workflow must describe the same units in the same order."""
+
+    def test_phases_are_ordered_like_the_rounds(self):
+        from reconx import dashboard
+
+        rows = dashboard._phases_in_workflow_order()
+        with_rounds = [r["id"] for r in rows if r.get("rounds")]
+        self.assertEqual(with_rounds[:8], [1, 5, 2, 8, 7, 9, 11, 12])
+        with_rounds.sort(key=lambda pid: next(r["rounds"][0]["round"] for r in rows if r["id"] == pid))
+        self.assertEqual(with_rounds, [1, 5, 2, 8, 7, 9, 11, 12], "round order must be ascending")
+        extras = [r["id"] for r in rows if not r.get("rounds")]
+        self.assertEqual(extras, sorted(extras), "phases without a round follow in numeric order")
+
+    def test_a_phase_carries_every_round_that_uses_it(self):
+        from reconx import dashboard
+
+        phase5 = dashboard._phase_with_rounds(5)
+        self.assertEqual([r["round"] for r in phase5["rounds"]], [2, 4, 6])
+        self.assertEqual(phase5["round"], 2)
+
+    def test_phase_without_a_round_is_labelled_as_a_phase(self):
+        from reconx import dashboard
+
+        phase3 = dashboard._phase_with_rounds(3)
+        self.assertEqual(phase3["rounds"], [])
+        self.assertNotIn("round_title", phase3)
+
+    def test_every_round_is_covered_by_exactly_one_phase(self):
+        from reconx import dashboard, workflow
+
+        seen = {}
+        for row in dashboard._phases_in_workflow_order():
+            for r in row.get("rounds", []):
+                seen.setdefault(r["round"], []).append(row["id"])
+        self.assertEqual(sorted(seen), list(range(1, 12)))
+        for round_no, phases in seen.items():
+            self.assertEqual(len(phases), 1, f"round {round_no} claimed by {phases}")
+
+    def test_ui_labels_cards_by_round_and_links_back(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("ROUND '+r.round", page)
+        self.assertIn('data-round="', page)
+        self.assertIn("wfRound-", page)
+        self.assertIn("VIEW_ALIASES", page, "#overview must be a shareable URL")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -426,6 +426,12 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 
 /* ---------- phases ---------- */
 .phases{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.phase .rno-chip{font:500 10px/1 var(--mono);letter-spacing:.8px;color:var(--accent);
+  background:var(--accent-dim);padding:3px 6px;border-radius:5px}
+.phase .rounds-note{font:500 10px/1 var(--mono);color:var(--faint)}
+.phase .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.phase .name{display:block;margin:7px 0 0;font:600 13.5px/1.35 var(--sans);color:var(--text)}
+.phase button.ghost{font-size:11px;padding:4px 8px}
 .phase{background:var(--surface2);border:1px solid var(--line);border-radius:var(--r);
   padding:12px 13px;display:flex;flex-direction:column;gap:6px;transition:.14s}
 .phase:hover{border-color:var(--line2);background:var(--surface3)}
@@ -1066,6 +1072,7 @@ function showView(v){
     $('#view-'+x).classList.toggle('on',x===v);
     $('#tab-'+x).classList.toggle('on',x===v);
   });
+  if(v==='home' && phasesCache.length) renderPhases(phasesCache);
   if(v==='workflow') loadWorkflow();
   if(v==='capture') loadCapture();
   if(v==='tips'&&!state.tipsLoaded) loadTips();
@@ -1073,7 +1080,7 @@ function showView(v){
   if(v==='settings'){ loadSettings(); loadKeys(); loadExtension(); }
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
-  history.replaceState(null,'','#'+(v==='home'?'':v));
+  history.replaceState(null,'','#'+(v==='home'?'overview':v));
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>showView(b.dataset.view));
 
@@ -1173,7 +1180,7 @@ function renderWorkflow(d){
 
   rounds.forEach(r=>{
     const id='why-'+r.key;
-    h+='<div class="wf-round"><div class="hd"><h3><span class="rno">ROUND '+r.round+'</span>'
+    h+='<div class="wf-round" id="wfRound-'+r.round+'"><div class="hd"><h3><span class="rno">ROUND '+r.round+'</span>'
       +wfEsc(r.title)+'</h3>'
       +'<button class="wf-help" onclick="document.getElementById(\''+id+'\').classList.toggle(\'on\')">Help me learn!</button>'
       +((r.missing||0)>0
@@ -1234,12 +1241,22 @@ function renderPhases(phases){
     const status=st.status||'pending';
     const count=(st.counts&&st.counts.count)||0;
     const gated=p.active;
-    return `<div class="phase ${gated?'gated':''}">
+    // Same vocabulary as the Workflow view: a phase is the unit that runs, the round is
+    // the name the workflow gives it. Phases are labelled by round so the two views agree.
+    const rounds=p.rounds||[];
+    const label=rounds.length?rounds.map(r=>'ROUND '+r.round).join(' · '):'PHASE '+p.id;
+    const title=rounds.length?rounds[0].title:p.name;
+    const extra=rounds.length>1
+      ?'<span class="rounds-note" title="'+esc(rounds.map(r=>'Round '+r.round).join(', '))+'">'
+        +'+'+(rounds.length-1)+' round'+(rounds.length>2?'s':'')+'</span>':'';
+    return `<div class="phase ${gated?'gated':''}" id="phase-${p.id}">
       <div class="top"><span class="num">${String(p.id).padStart(2,'0')}</span>
-        <span class="name">${esc(p.name)}</span></div>
-      <div class="desc">${esc(p.desc)}</div>
+        <span class="rno-chip">${esc(label)}</span>${extra}</div>
+      <div class="name">${esc(title)}</div>
+      <div class="desc">${esc(p.name)}${p.desc?' — '+esc(p.desc):''}</div>
       <div class="foot">
         <button data-run="${p.id}" class="${gated?'warn':''}">${status==='done'?'Re-run':'Run'}</button>
+        ${rounds.length?`<button class="ghost" data-round="${rounds[0].round}">Round ${rounds[0].round}</button>`:''}
         ${gated?'<span class="small" title="needs Active">target traffic</span>':''}
         <span class="meta"><span class="status ${status}"><span class="dot"></span>${status}</span>
         ${count?`<span>${count.toLocaleString()}</span>`:''}
@@ -1247,6 +1264,10 @@ function renderPhases(phases){
       </div></div>`;
   }).join('');
   document.querySelectorAll('[data-run]').forEach(b=>b.onclick=()=>runPhase(+b.dataset.run));
+  document.querySelectorAll('[data-round]').forEach(b=>b.onclick=()=>{
+    showView('workflow');
+    setTimeout(()=>{const el=document.getElementById('wfRound-'+b.dataset.round); if(el) el.scrollIntoView({behavior:'smooth',block:'center'});},400);
+  });
   const done=Object.values(state.statuses).filter(s=>s.status==='done').length;
   $('#phaseSummary').textContent=`${done} / ${phases.length} complete`;
 }
@@ -2179,8 +2200,14 @@ async function refresh(first){
     if(empty) empty.remove();          // history arrived: drop the placeholder
   }
 }
-const VIEWS=['workflow','capture','projects','artifacts','tips','explain','settings'];
-const initial=(location.hash||'').replace('#','');
+const VIEWS=['workflow','capture','home','projects','artifacts','tips','explain','settings'];
+// the tab reads "Overview" but the view id is `home`; accept both in a URL
+const VIEW_ALIASES={overview:'home',phases:'home',settings:'settings'};
+function normaliseView(v){
+  v=String(v||'').toLowerCase();
+  return VIEW_ALIASES[v]||v;
+}
+const initial=normaliseView((location.hash||'').replace('#',''));
 try{state.eng=localStorage.getItem('reconx.eng')||null}catch(e){}
 refresh(true).then(()=>{
   showView(VIEWS.includes(initial)?initial:(state.eng?'workflow':'projects'));
@@ -2194,8 +2221,8 @@ refresh(true).then(()=>{
 setInterval(()=>refresh(false),2500);
 setInterval(()=>{ if((state.running||{}).busy && state.view==='workflow') loadWorkflow(); }, 3000);
 window.addEventListener('hashchange',()=>{
-  const h=(location.hash||'').replace('#','');
-  showView(VIEWS.includes(h)?h:'home');
+  const h=normaliseView((location.hash||'').replace('#',''));
+  showView(VIEWS.includes(h)?h:(h==='home'?'home':'workflow'));
 });
 </script></body></html>"""
 
@@ -3258,12 +3285,44 @@ class Handler(BaseHTTPRequestHandler):
                             if owner is None or (row.get("owner") or "local") == owner.lower()],
             "selected": eng.name if eng else None,
             "domain": eng.domain if eng else None,
-            "phases": [phases_mod.meta(n) for n in sorted(phases_mod.PHASES)],
+            # Overview lists the same units the Workflow view shows: a phase is what runs,
+            # a round is how the workflow names it. A phase can serve several rounds
+            # (5 is rounds 2, 4 and 6), so carry every round it backs.
+            "phases": _phases_in_workflow_order(),
             "statuses": statuses,
             "counts": eng.counts() if eng else {},
             "manager": snapshot,
             "running": _running_info(snapshot),
         }
+
+
+def _phases_in_workflow_order() -> list[dict]:
+    """Phases ordered the way the workflow runs them, then the extras.
+
+    Overview used to sort by phase number, which reads 1,2,3,4,5 while the workflow runs
+    1,5,2,8,7,9,11,12 — same tools, contradictory order. Sorting by the first round that
+    drives a phase makes the two views agree; phases no round uses (infrastructure, WAF,
+    vhosts, GitHub, takeover, attack sweep) follow in numeric order.
+    """
+    rows = [_phase_with_rounds(n) for n in sorted(phases_mod.PHASES)]
+    rounds = [row for row in rows if row.get("rounds")]
+    extras = [row for row in rows if not row.get("rounds")]
+    rounds.sort(key=lambda row: row["rounds"][0]["round"])
+    extras.sort(key=lambda row: row["id"])
+    return rounds + extras
+
+
+def _phase_with_rounds(number: int) -> dict:
+    """Phase metadata plus the workflow round(s) that use it."""
+    meta = phases_mod.meta(number)
+    rounds = [{"round": spec["round"], "title": spec["title"], "key": spec["key"]}
+              for spec in workflow_mod.ROUNDS if spec["phase"] == number]
+    meta["rounds"] = rounds
+    if rounds:
+        # the first round is the one this phase is "about"; the rest reuse it
+        meta["round"] = rounds[0]["round"]
+        meta["round_title"] = rounds[0]["title"]
+    return meta
 
 
 def _running_info(snapshot: dict) -> dict:

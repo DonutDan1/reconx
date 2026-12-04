@@ -3,6 +3,21 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.19.1]
+
+### Changed
+- Overview now speaks the Workflow's language: each phase card carries a `ROUND n` chip and
+  the workflow round title (a phase used by several rounds shows them all, e.g.
+  `ROUND 2 · ROUND 4 · ROUND 6`), with the phase name as the description line.
+- Phases are listed in workflow order (1, 5, 2, 8, 7, 9, 11, 12 …) instead of numeric
+  order, so the two views no longer contradict each other; phases no round uses
+  (infrastructure, WAF, vhosts, GitHub, takeover, attack sweep) follow as `PHASE n`.
+- Each card gains a `Round n` button that jumps to that round in the Workflow view.
+
+### Fixed
+- `#overview` (and `#home`) now open the Overview tab; the SPA wrote `#overview` but its
+  boot code did not recognise it, so a deep link always landed on Workflow.
+
 ## [0.19.0]
 
 ### Added
