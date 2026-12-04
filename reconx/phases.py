@@ -1,0 +1,1573 @@
+"""The thirteen phases.
+
+Each phase is a function ``phaseN(ctx) -> dict``. Rules every phase follows:
+
+* **No hard dependency** on a single binary; the registry's fallback is used and
+  the substitution is recorded in the notes.
+* **Scope is enforced on output**, not just input: hosts discovered by a passive
+  source are filtered through ``ctx.scope`` before they touch another tool.
+* **Bounded work**: host/IP/endpoint counts are capped per profile so a
+  400-host target cannot turn phase 9 into an eight-hour crawl.
+* **Streaming, not buffering**: tools write artifacts; Python only counts lines
+  and runs cheap filters.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import registry, wordlists
+from . import attacktools as attack_set
+from .governor import Governor
+from .runner import RunCancelled
+from .runner import Runner, count_lines, dedupe_append, read_lines, write_lines
+from .scope import Scope, normalise, root_domain
+from .state import Engagement
+
+# Caps that keep a run honest on small hardware. Overridden by --deep/--max-*.
+CAPS = {
+    "httpx_hosts": 5000,
+    "whatweb_hosts": 40,
+    "vhost_ips": 8,
+    "crawl_hosts": 25,
+    "param_endpoints": 25,
+    "js_downloads": 200,
+    "dir_hosts": 6,
+    "ports_ips": 120,
+    "nmap_hosts": 8,
+    "nuclei_hosts": 800,
+    "takeover_hosts": 3000,
+    "attack_endpoints": 20,
+}
+CAPS_DEEP = {k: v * 4 for k, v in CAPS.items()}
+CAPS_DEEP["js_downloads"] = 1200
+CAPS_DEEP["dir_hosts"] = 40
+
+GREP_CATEGORIES = {
+    "urls_api.txt": r"\.(json|xml|graphql|gql)(\?|$)",
+    "urls_backend.txt": r"\.(php|asp|aspx|jsp|cfm|cgi)(\?|$)",
+    "urls_auth.txt": r"(login|signin|auth|oauth|reset|password|token)",
+    "urls_upload.txt": r"(upload|file|download|image|media)",
+    "urls_admin.txt": r"(admin|dashboard|internal|manage|console)",
+    "urls_sensitive.txt": r"\.(env|bak|backup|old|config|conf|sql|log|dump|db|swp|zip|tar|tgz|gz|rar|7z|pem|key|crt|htpasswd|DS_Store)(\?|$)",
+    "urls_redirect.txt": r"(redirect|callback|goto|return|dest=|r=|u=|url=|next=|continue=)",
+    "urls_cloud.txt": r"(aws|amazonaws|s3|bucket|gcp|azure|token|apikey|api[_-]?key|secret)",
+    "idor_candidates.txt": r"[0-9]{2,}",
+}
+
+SECRET_PATTERNS = [
+    (r"AKIA[0-9A-Z]{16}", "aws_access_key"),
+    (r"ASIA[0-9A-Z]{16}", "aws_temp_key"),
+    (r"AIza[0-9A-Za-z\-_]{35}", "google_api_key"),
+    (r"ghp_[0-9A-Za-z]{36}", "github_pat"),
+    (r"github_pat_[0-9A-Za-z_]{40,}", "github_fine_grained"),
+    (r"xox[baprs]-[0-9A-Za-z\-]{10,}", "slack_token"),
+    (r"sk_live_[0-9A-Za-z]{20,}", "stripe_live"),
+    (r"-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----", "private_key"),
+    (r"(?i)(api[_-]?key|apikey|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*['\"][^'\"]{8,}['\"]", "generic_cred"),
+    (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "jwt"),
+]
+
+# Well-known CNAME targets that indicate takeover candidates when unclaimed.
+TAKEOVER_FINGERPRINTS = {
+    "herokuapp.com": "Heroku",
+    "herokudns.com": "Heroku",
+    "s3.amazonaws.com": "AWS S3",
+    "storage.googleapis.com": "GCS",
+    "cloudfront.net": "CloudFront",
+    "azurewebsites.net": "Azure App Service",
+    "cloudapp.azure.com": "Azure",
+    "blob.core.windows.net": "Azure Blob",
+    "trafficmanager.net": "Azure TM",
+    "github.io": "GitHub Pages",
+    "gitlab.io": "GitLab Pages",
+    "netlify.app": "Netlify",
+    "netlify.com": "Netlify",
+    "vercel.app": "Vercel",
+    "ghost.io": "Ghost",
+    "zendesk.com": "Zendesk",
+    "readme.io": "ReadMe",
+    "statuspage.io": "Statuspage",
+    "surge.sh": "Surge",
+    "bitbucket.io": "Bitbucket",
+    "pantheonsite.io": "Pantheon",
+    "fastly.net": "Fastly",
+    "akamaiedge.net": "Akamai",
+    "unbouncepages.com": "Unbounce",
+    "cargocollective.com": "Cargo",
+    "aftership.com": "AfterShip",
+    "desk.com": "Desk",
+    "helpjuice.com": "Helpjuice",
+    "helpscoutdocs.com": "HelpScout",
+    "intercom.help": "Intercom",
+    "ngrok.io": "ngrok",
+    "wpengine.com": "WPEngine",
+}
+
+
+def _chrome_path() -> str | None:
+    """Locate a Chrome/Chromium binary for gowitness (portable across distros)."""
+    import shutil
+
+    env = os.environ.get("RECONX_CHROME")
+    if env and Path(env).exists():
+        return env
+    for name in ("google-chrome", "google-chrome-stable", "chromium",
+                 "chromium-browser", "brave-browser", "microsoft-edge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+@dataclass
+class Ctx:
+    eng: Engagement
+    runner: Runner
+    gov: Governor
+    deep: bool = False
+    active: bool = False
+    inject: bool = False
+    opts: dict = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    started: float = field(default_factory=time.time)
+
+    # ------------------------------------------------------------------ helpers
+    @property
+    def domain(self) -> str:
+        return self.eng.domain
+
+    @property
+    def scope(self) -> Scope:
+        return self.eng.scope
+
+    @property
+    def artifacts(self) -> Path:
+        """Artifacts directory. Phases that need real paths (downloads, caches) use this."""
+        return self.eng.artifacts
+
+    @property
+    def logs(self) -> Path:
+        return self.eng.logs
+
+    @property
+    def reports(self) -> Path:
+        return self.eng.reports
+
+    @property
+    def caps(self) -> dict:
+        base = dict(CAPS_DEEP if self.deep else CAPS)
+        for key, value in (self.opts.get("caps") or {}).items():
+            if key in base:
+                try:
+                    base[key] = int(value)
+                except (TypeError, ValueError):
+                    pass
+        return base
+
+    def path(self, name: str) -> Path:
+        return self.eng.artifact(name)
+
+    def write(self, name: str, lines) -> int:
+        """Write a canonical artifact — a no-op in dry-run.
+
+        Dry-run executes no tools, so derived lists are empty; writing them
+        would erase what a real run already collected (a dry-run phase 5 used to
+        truncate alive.txt to zero lines).
+        """
+        if self.dry_run:
+            return 0
+        return write_lines(self.path(name), lines)
+
+    def note(self, msg: str) -> None:
+        self.notes.append(msg)
+        self.runner._emit("note", message=msg)
+
+    def wl(self, kind: str) -> Path | None:
+        preferred = None
+        if kind == "dns":
+            preferred = self.gov.profile.dns_wordlist
+        elif kind == "web":
+            preferred = self.gov.profile.web_wordlist
+        path = wordlists.resolve(kind, preferred)
+        if path is None:
+            self.note(f"no {kind} wordlist found — phase degraded (see `reconx wordlists`)")
+        return path
+
+    def hosts(self, name: str, cap: int | None = None) -> list[str]:
+        path = self.path(name)
+        hosts = read_lines(path, limit=cap)
+        keep, dropped = self.scope.filter_hosts(hosts)
+        if dropped:
+            self.note(f"{name}: dropped {dropped} out-of-scope entries")
+        return keep
+
+    def merge(self, sources: list[str], target: str, replace: bool = False) -> int:
+        """Union sources into ``target`` (additive by default).
+
+        This used to unlink the destination first, so a phase re-run whose tools
+        returned nothing silently erased the corpus — a 20,003-URL ``urls_all.txt``
+        became 8 lines. Merging is now additive: pass ``replace=True`` only when
+        the caller is intentionally rebuilding from scratch.
+        """
+        dst = self.path(target)
+        if self.dry_run:
+            return 0
+        if replace and dst.exists():
+            dst.unlink()
+        added = 0
+        for src in sources:
+            src_path = self.path(src)
+            if src_path.exists() and src_path != dst:
+                added += dedupe_append(src_path, dst)
+        if not dst.exists():
+            write_lines(dst, [])
+        return added
+
+    def run(self, argv: list[str], out: str | None, **kw):
+        if self.runner.cancelled():
+            raise RunCancelled()
+        return self.runner.run(argv, out, **kw)
+
+    @property
+    def dry_run(self) -> bool:
+        return bool(getattr(self.runner, "dry_run", False))
+
+    def elapsed(self) -> float:
+        return time.time() - self.started
+
+
+# --------------------------------------------------------------------------- meta
+PHASES: dict[int, dict] = {
+    1: {"name": "Passive subdomain enumeration", "active": False, "touches": False,
+        "desc": "subfinder, assetfinder, crt.sh, chaos, findomain, github-subdomains"},
+    2: {"name": "Active enumeration & bruteforce", "active": True, "touches": True,
+        "desc": "puredns/dnsx bruteforce, gotator permutations, ffuf vhost fuzz"},
+    3: {"name": "Infrastructure mapping", "active": False, "touches": False,
+        "desc": "asnmap -> ASN -> CIDR -> PTR, TLD expansion"},
+    4: {"name": "WAF bypass & origin IP", "active": False, "touches": False,
+        "desc": "favicon hashes, analytics pivots, CDN classification"},
+    5: {"name": "Merge, resolve & alive detection", "active": False, "touches": True,
+        "desc": "httpx probe, screenshots, tech fingerprint (in-scope HTTP only)"},
+    6: {"name": "Virtual host enumeration", "active": True, "touches": True,
+        "desc": "Host: FUZZ against discovered IPs, TLS-cert hostnames"},
+    7: {"name": "URL & endpoint discovery", "active": False, "touches": True,
+        "desc": "wayback, gau, katana, gospider, parameter mining"},
+    8: {"name": "JavaScript & secret extraction", "active": False, "touches": True,
+        "desc": "subjs, jsluice, source maps, trufflehog, regex sweep"},
+    9: {"name": "Directory & sensitive file discovery", "active": True, "touches": True,
+        "desc": "feroxbuster/ffuf, bfac, robots history, wayback files"},
+    10: {"name": "GitHub & source intelligence", "active": False, "touches": False,
+         "desc": "gitdorker, trufflehog github, metadata extraction"},
+    11: {"name": "Port scanning & services", "active": True, "touches": True,
+         "desc": "naabu, nmap version scan, network templates"},
+    12: {"name": "Automated vulnerability scanning", "active": True, "touches": True,
+         "desc": "nuclei (and sqlmap/dalfox only with --inject)"},
+    13: {"name": "Subdomain takeover detection", "active": False, "touches": True,
+         "desc": "subzy, CNAME fingerprinting, dangling-target confirmation"},
+    14: {"name": "Per-class attack-tool sweep", "active": True, "touches": True,
+         "desc": "XSS, SQLi, CMDi/SSTI, LFI, SSRF, cache, smuggling, 403 bypass, GraphQL, "
+                 "secrets, exposed git — whichever catalogue tools are installed"},
+}
+
+
+def meta(n: int) -> dict:
+    return {"id": n, **PHASES[n]}
+
+
+# ------------------------------------------------------------------ phase 1
+HOST_RE = re.compile(r"\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})\b", re.I)
+
+
+def extract_hosts(path: Path, keep_extra: bool = False) -> int:
+    """Rewrite a noisy artefact into one host per line.
+
+    Several of these tools print ASCII banners, colour codes and prose on the
+    same stream as their results (analyticsrelationships, cdncheck, metafinder).
+    Extracting hosts keeps the artefact usable by the next phase and keeps
+    banners out of the log.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    found = {m.group(1).lower().strip(".") for m in HOST_RE.finditer(text)}
+    found.discard("")
+    if not found:
+        return 0
+    write_lines(path, sorted(found))
+    return len(found)
+
+
+JSLEAK_LINE = re.compile(r"\[\+\]\s*Found\s+(link|secret):\s*\[(.+?)\](?:\s+in\s+\[(.+?)\])?")
+
+
+def parse_jsleak(path: Path) -> tuple[list[str], list[str]]:
+    """jsleak prints ``[+] Found link: [url] in [source]`` — keep both kinds."""
+    links: list[str] = []
+    secrets: list[str] = []
+    for line in read_lines(path):
+        match = JSLEAK_LINE.search(line)
+        if not match:
+            continue
+        kind, value, source = match.group(1), match.group(2).strip(), (match.group(3) or "").strip()
+        if kind == "link":
+            if value.startswith("http"):
+                links.append(value)
+        else:
+            secrets.append(f"{source or 'jsleak'}\tjsleak-{kind}\t{value[:160]}")
+    return links, secrets
+
+
+def parse_jsluice(path: Path) -> list[str]:
+    """jsluice secrets emits JSON lines with kind/data/filename (values truncated)."""
+    out: list[str] = []
+    for line in read_lines(path):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        data = row.get("data") or {}
+        value = data.get("key") or data.get("secret") or data.get("value") or ""
+        label = row.get("kind") or "jsluice"
+        filename = row.get("filename") or "js"
+        if value:
+            out.append(f"{filename}\tjsluice-{label}\t{str(value)[:160]}")
+    return out
+
+
+def phase1_passive(ctx: Ctx) -> dict:
+    dom, prof = ctx.domain, ctx.gov.profile
+    produced: list[str] = []
+    used: list[str] = []
+
+    if registry.available("subfinder"):
+        ctx.run(["subfinder", "-d", dom, "-all", "-recursive", "-silent"],
+                "subs_subfinder.txt", timeout=420)
+        produced.append("subs_subfinder.txt"); used.append("subfinder")
+    else:
+        ctx.note("subfinder missing — passive coverage relies on crt.sh only")
+
+    if registry.available("assetfinder"):
+        ctx.run(["assetfinder", "--subs-only", dom], "subs_assetfinder.txt", timeout=180)
+        produced.append("subs_assetfinder.txt"); used.append("assetfinder")
+
+    # Certificate transparency: always possible with curl, no API key.
+    # crt.sh is flaky (502s under load), so retry once against each form of the
+    # query before giving up, and say so instead of silently producing 0 hosts.
+    ct_ok = False
+    for url in (f"https://crt.sh/?q=%25.{dom}&output=json",
+                f"https://crt.sh/?identity=%25.{dom}&output=json"):
+        res = ctx.run(["curl", "-fsSL", "--retry", "2", "--retry-delay", "2",
+                       "--retry-all-errors", "--max-time", "90", url],
+                      "subs_crtsh_raw.json", timeout=120)
+        if ctx.path("subs_crtsh_raw.json").exists() and ctx.path("subs_crtsh_raw.json").stat().st_size:
+            ct_ok = True
+            break
+    if not ct_ok and not ctx.dry_run:
+        ctx.note("crt.sh returned nothing (it 502s under load) — subfinder/findomain still cover CT")
+    raw = ctx.path("subs_crtsh_raw.json")
+    hosts: set[str] = set()
+    if raw.exists() and raw.stat().st_size:
+        try:
+            for row in json.loads(raw.read_text(encoding="utf-8", errors="replace")):
+                for name in str(row.get("name_value", "")).split("\n"):
+                    name = name.strip().lower().lstrip("*.")
+                    if name.endswith(dom) and " " not in name:
+                        hosts.add(name)
+        except (json.JSONDecodeError, AttributeError):
+            ctx.note("crt.sh returned non-JSON (rate limited?) — skipping CT results")
+    write_lines(ctx.path("subs_crtsh.txt"), sorted(hosts))
+    produced.append("subs_crtsh.txt"); used.append("crt.sh")
+    raw.unlink(missing_ok=True)
+
+    if registry.available("chaos") and os.environ.get("PDCP_API_KEY"):
+        ctx.run(["chaos", "-d", dom, "-silent"], "subs_chaos.txt", timeout=180)
+        produced.append("subs_chaos.txt"); used.append("chaos")
+
+    if registry.available("findomain"):
+        ctx.run(["findomain", "-t", dom, "-q"], "subs_findomain.txt", timeout=300)
+        produced.append("subs_findomain.txt"); used.append("findomain")
+
+    if registry.available("github-subdomains") and os.environ.get("GITHUB_TOKEN"):
+        ctx.run(["github-subdomains", "-d", dom, "-t", os.environ["GITHUB_TOKEN"]],
+                "subs_github.txt", timeout=300)
+        produced.append("subs_github.txt"); used.append("github-subdomains")
+
+    if ctx.deep and registry.available("amass"):
+        ctx.run(["amass", "enum", "-d", dom, "-silent"], "subs_amass.txt", timeout=1800)
+        produced.append("subs_amass.txt"); used.append("amass")
+
+    total = ctx.merge(produced, "subs_passive.txt")
+    keep, dropped = ctx.scope.filter_hosts(read_lines(ctx.path("subs_passive.txt")))
+    write_lines(ctx.path("subs_passive.txt"), keep)
+    if dropped:
+        ctx.note(f"passive: dropped {dropped} hosts outside {ctx.scope.summary()}")
+    return {"count": len(keep), "artifacts": produced + ["subs_passive.txt"],
+            "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 2
+def phase2_active(ctx: Ctx) -> dict:
+    dom = ctx.domain
+    prof = ctx.gov.profile
+    wl = ctx.wl("dns")
+    produced: list[str] = []
+    used: list[str] = []
+
+    if wl is None:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no DNS wordlist; install SecLists or set RECONX_WORDLIST_DIR"]}
+
+    resolvers = wordlists.resolvers_file() or wordlists.seed_resolvers()
+    if registry.available("puredns") and registry.available("massdns") and resolvers:
+        ctx.run(["puredns", "bruteforce", str(wl), dom, "-r", str(resolvers), "-q",
+                 "--rate-limit", str(prof.httpx_threads * 30)],
+                "subs_puredns.txt", timeout=1800)
+        produced.append("subs_puredns.txt"); used.append("puredns")
+    elif registry.available("dnsx"):
+        ctx.run(["dnsx", "-d", dom, "-w", str(wl), "-silent", "-t",
+                 str(prof.httpx_threads)], "subs_dnsx.txt", timeout=1800)
+        produced.append("subs_dnsx.txt"); used.append("dnsx (puredns fallback)")
+        if not resolvers:
+            ctx.note("no resolver list; dnsx used system resolvers")
+
+    if registry.available("dnscan") and ctx.deep:
+        script = registry.get("dnscan").path() or "dnscan.py"
+        ctx.run(["python3", script, "-d", dom, "-w", str(wl), "-t", "50"],
+                "subs_dnscan.txt", timeout=1800)
+        produced.append("subs_dnscan.txt"); used.append("dnscan")
+
+    # Live certificate monitoring is long-running; report the option, don't block.
+    if registry.available("gungnir"):
+        ctx.note("gungnir available: run `gungnir -d %s` separately for continuous CT monitoring" % dom)
+
+    ctx.merge(produced, "subs_active.txt")
+    base = read_lines(ctx.path("subs_active.txt"))
+
+    # Permutations from what we already know (cheap, high yield).
+    if registry.available("gotator") and base:
+        write_lines(ctx.path(".subs_for_perm.txt"), base)
+        ctx.run(["gotator", "-sub", str(ctx.path(".subs_for_perm.txt")),
+                 "-perm", str(wl), "-depth", "1", "-numbers", "3", "-mindup"],
+                "subs_permuted_raw.txt", timeout=600)
+        raw = ctx.path("subs_permuted_raw.txt")
+        if raw.exists() and count_lines(raw):
+            if registry.available("puredns") and resolvers:
+                ctx.run(["puredns", "resolve", str(raw), "-r", str(resolvers), "-q"],
+                        "subs_permuted.txt", timeout=1200)
+            elif registry.available("dnsx"):
+                ctx.run(["dnsx", "-silent", "-t", str(prof.httpx_threads)],
+                        "subs_permuted.txt", stdin_path=raw, timeout=1200)
+        if ctx.path("subs_permuted.txt").exists():
+            used.append("gotator")
+
+    if registry.available("ffuf"):
+        ctx.run(["ffuf", "-u", f"https://FUZZ.{dom}/", "-w", str(wl),
+                 "-mc", "200,301,302,403", "-ac", "-t", str(prof.ffuf_threads),
+                 "-timeout", "8", "-s"],
+                "subs_ffuf_raw.txt", timeout=1800)
+        raw = ctx.path("subs_ffuf_raw.txt")
+        if raw.exists():
+            found = [line.strip() for line in read_lines(raw) if line.strip()]
+            write_lines(ctx.path("subs_ffuf.txt"), found)
+            used.append("ffuf")
+
+    total = ctx.merge(["subs_active.txt", "subs_permuted.txt", "subs_ffuf.txt"],
+                      "subs_active.txt")
+    keep, dropped = ctx.scope.filter_hosts(read_lines(ctx.path("subs_active.txt")))
+    write_lines(ctx.path("subs_active.txt"), keep)
+    ctx.path(".subs_for_perm.txt").unlink(missing_ok=True)
+    return {"count": len(keep), "artifacts": produced + ["subs_active.txt"],
+            "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 3
+def phase3_infra(ctx: Ctx) -> dict:
+    dom = ctx.domain
+    produced: list[str] = []
+    used: list[str] = []
+    asns: set[str] = set()
+
+    if registry.available("asnmap"):
+        ctx.run(["asnmap", "-d", dom, "-silent"], "asnmap_raw.txt", timeout=180)
+        for line in read_lines(ctx.path("asnmap_raw.txt")):
+            m = re.search(r"AS(\d{2,})", line, re.I)
+            if m:
+                asns.add(f"AS{m.group(1)}")
+        produced.append("asnmap_raw.txt"); used.append("asnmap")
+        if not asns and not ctx.dry_run and not os.environ.get("PDCP_API_KEY"):
+            ctx.note("asnmap needs PDCP_API_KEY (free, ProjectDiscovery) — "
+                     "add it under Settings → Provider API keys, then rerun phase 3")
+        elif not asns:
+            ctx.note("asnmap returned no ASN for this domain (shared hosting or no record)")
+    else:
+        ctx.note("asnmap missing — infrastructure mapping limited to PTR/TLD pivots")
+    if registry.available("spk") and ctx.deep:
+        ctx.run(["spk", "-json", "-s", root_domain(dom).split(".")[0]], "spk.json", timeout=180)
+        try:
+            for row in json.loads(ctx.path("spk.json").read_text(encoding="utf-8")):
+                if row.get("asn"):
+                    asns.add(f"AS{row['asn']}" if not str(row['asn']).upper().startswith("AS")
+                             else str(row["asn"]).upper())
+        except Exception:
+            pass
+        produced.append("spk.json"); used.append("spk")
+
+    write_lines(ctx.path("asns.txt"), sorted(asns))
+
+    cidrs: set[str] = set()
+    for asn in sorted(asns)[:5]:
+        ctx.run(["whois", "-h", "whois.radb.net", "--", f"-i origin {asn}"],
+                f"whois_{asn}.txt", timeout=120)
+        path = ctx.path(f"whois_{asn}.txt")
+        if path.exists():
+            for line in read_lines(path):
+                for m in re.finditer(r"(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})", line):
+                    cidrs.add(m.group(1))
+    write_lines(ctx.path("cidrs.txt"), sorted(cidrs))
+    if cidrs:
+        used.append("whois(radb)")
+
+    ips: set[str] = set()
+    cap_ip = 1024 if not ctx.deep else 8192
+    for cidr in sorted(cidrs)[:24]:
+        try:
+            import ipaddress
+
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if net.num_addresses > 4096 and not ctx.deep:
+            continue
+        for ip in list(net.hosts())[: max(1, cap_ip // max(1, len(cidrs)))]:
+            ips.add(str(ip))
+        if len(ips) >= cap_ip:
+            break
+    write_lines(ctx.path("infra_ips.txt"), sorted(ips))
+    produced.append("infra_ips.txt")
+    if ips:
+        ctx.note(f"infra: {len(cidrs)} CIDRs -> {len(ips)} IPs (capped for resource safety)")
+
+    if ips and registry.available("dnsx"):
+        write_lines(ctx.path(".ptr_input.txt"), sorted(ips)[:2048])
+        ctx.run(["dnsx", "-ptr", "-resp-only", "-silent", "-t", str(ctx.gov.profile.httpx_threads)],
+                "ptr_domains.txt", stdin_path=ctx.path(".ptr_input.txt"), timeout=900)
+        produced.append("ptr_domains.txt"); used.append("dnsx -ptr")
+        ctx.path(".ptr_input.txt").unlink(missing_ok=True)
+
+    if ctx.deep and registry.available("tldbrute"):
+        ctx.run(["tldbrute", "-d", root_domain(dom)], "tld_variants.txt", timeout=600)
+        produced.append("tld_variants.txt"); used.append("tldbrute")
+
+    return {"count": len(ips), "artifacts": produced + ["asns.txt", "cidrs.txt"],
+            "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 4
+def phase4_origin(ctx: Ctx) -> dict:
+    dom = ctx.domain
+    produced: list[str] = []
+    used: list[str] = []
+    candidates: set[str] = set()
+
+    if registry.available("favirecon"):
+        ctx.run(["favirecon", "-u", f"https://{dom}/", "-v"], "favicon_hash.txt", timeout=180)
+        produced.append("favicon_hash.txt"); used.append("favirecon")
+        for line in read_lines(ctx.path("favicon_hash.txt")):
+            m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", line)
+            if m:
+                candidates.add(m.group(1))
+    elif registry.available("httpx"):
+        ctx.note("favirecon missing — falling back to httpx favicon hashing")
+        ctx.run(["httpx", "-u", f"https://{dom}/", "-favicon", "-silent"],
+                "favicon_hash.txt", timeout=120)
+        produced.append("favicon_hash.txt"); used.append("httpx -favicon")
+
+    if registry.available("analyticsrelationships"):
+        # The tool takes one URL (it follows that page's GA/GTM id to sibling
+        # domains); it does not read stdin, so ask it per live host.
+        targets = (ctx.hosts("alive.txt", cap=3) or [dom])
+        out = ctx.path("analytics_related.txt")
+        wrote = False
+        for index, host in enumerate(targets):
+            url = host if "://" in host else f"https://{host.lstrip('*')}/"
+            res = ctx.run(["analyticsrelationships", "-u", url], "analytics_related.txt",
+                          timeout=180, append=index > 0,
+                          env={"PYTHONWARNINGS": "ignore"})
+            if out.exists() and out.stat().st_size:
+                wrote = True
+        if wrote:
+            found = extract_hosts(out)
+            produced.append("analytics_related.txt")
+            used.append(f"analyticsrelationships ({found} related)")
+        else:
+            ctx.note("analyticsrelationships found no GA/GTM id on the probed pages")
+
+    if registry.available("cdncheck") and ctx.path("alive.txt").exists():
+        # cdncheck's input flag is -i/-input; "-l" exits 2 with a usage dump.
+        ctx.run(["cdncheck", "-i", str(ctx.path("alive.txt")), "-silent", "-resp"],
+                "cdn_classification.txt", timeout=300)
+        produced.append("cdn_classification.txt"); used.append("cdncheck")
+
+    if registry.available("favfreak"):
+        ctx.note("favfreak needs its own venv + Shodan key; run it manually for cross-IP matching")
+
+    write_lines(ctx.path("origin_candidates.txt"), sorted(candidates))
+    if not candidates:
+        ctx.note("origin: no candidate IPs from passive methods — try Shodan `http.favicon.hash:` or securitytrails")
+    return {"count": len(candidates), "artifacts": produced + ["origin_candidates.txt"],
+            "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 5
+def phase5_alive(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    produced: list[str] = []
+    used: list[str] = []
+
+    ctx.merge(["subs_passive.txt", "subs_active.txt", "ptr_domains.txt",
+               "origin_candidates.txt", "alive.txt"], "subs_all.txt")
+    all_hosts = ctx.hosts("subs_all.txt")
+    write_lines(ctx.path("subs_all.txt"), all_hosts)
+    produced.append("subs_all.txt")
+    if not all_hosts:
+        return {"count": 0, "artifacts": produced, "tools": [],
+                "notes": ["no hosts to probe — run phase 1 first"] + list(ctx.notes)}
+
+    targets = all_hosts[: ctx.caps["httpx_hosts"]]
+    write_lines(ctx.path(".httpx_in.txt"), targets)
+    if registry.available("httpx"):
+        ctx.run(["httpx", "-silent", "-status-code", "-content-length", "-web-server",
+                 "-title", "-tech-detect", "-follow-redirects",
+                 "-threads", str(prof.httpx_threads), "-timeout", "10",
+                 "-rate-limit", str(max(20, prof.httpx_threads * 2))],
+                "alive_raw.txt", stdin_path=ctx.path(".httpx_in.txt"), timeout=1800)
+        produced.append("alive_raw.txt"); used.append("httpx")
+        urls = []
+        for line in read_lines(ctx.path("alive_raw.txt")):
+            m = re.match(r"(https?://\S+)", line)
+            if m:
+                urls.append(m.group(1))
+        ctx.write("alive.txt", urls)
+        ctx.write("alive_enriched.txt", read_lines(ctx.path("alive_raw.txt")))
+        produced += ["alive.txt", "alive_enriched.txt"]
+    else:
+        ctx.note("httpx missing — alive detection skipped (install: reconx install --tool httpx)")
+    ctx.path(".httpx_in.txt").unlink(missing_ok=True)
+
+    alive = read_lines(ctx.path("alive.txt"))
+    if alive and registry.available("whatweb"):
+        sample = alive[: ctx.caps["whatweb_hosts"]]
+        write_lines(ctx.path(".whatweb_in.txt"), sample)
+        ctx.run(["whatweb", "-i", str(ctx.path(".whatweb_in.txt")), "-a", "3",
+                 "-t", str(prof.ffuf_threads), "--log-brief", str(ctx.path("whatweb.txt"))],
+                None, timeout=900)
+        ctx.path(".whatweb_in.txt").unlink(missing_ok=True)
+        if ctx.path("whatweb.txt").exists():
+            produced.append("whatweb.txt"); used.append("whatweb")
+
+    if alive and registry.available("gowitness"):
+        write_lines(ctx.path(".gowitness_in.txt"), alive[: ctx.caps["httpx_hosts"]])
+        argv = ["gowitness", "scan", "file",
+                "-f", str(ctx.path(".gowitness_in.txt")),
+                "-s", str(ctx.eng.screenshots),
+                "-t", str(max(2, prof.katana_concurrency + 2)),
+                "--timeout", "30",
+                "--screenshot-format", "jpeg",
+                "--write-db",
+                "--write-db-uri", f"sqlite://{ctx.eng.root / 'gowitness.sqlite'}",
+                "-q"]
+        chrome = _chrome_path()
+        if chrome:
+            argv += ["--chrome-path", chrome]
+        ctx.run(argv, None, timeout=1800)
+        ctx.path(".gowitness_in.txt").unlink(missing_ok=True)
+        shots = list(ctx.eng.screenshots.rglob("*.png")) + list(ctx.eng.screenshots.rglob("*.jpeg"))
+        if shots:
+            produced.append("screenshots/"); used.append("gowitness")
+            ctx.note(f"screenshots: {len(shots)} captured -> {ctx.eng.screenshots}")
+    elif alive:
+        ctx.note("gowitness missing — no screenshots (reconx install --tool gowitness)")
+
+    return {"count": len(alive), "artifacts": produced, "tools": used,
+            "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 6
+def phase6_vhost(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    wl = ctx.wl("dns")
+    ips = read_lines(ctx.path("infra_ips.txt"), limit=ctx.caps["vhost_ips"])
+    produced: list[str] = []
+    used: list[str] = []
+    if not ips:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no IPs from phase 3 — vhost fuzzing needs a known IP"]}
+    if wl is None or not registry.available("ffuf"):
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["need ffuf + a DNS wordlist for vhost fuzzing"]}
+
+    found: list[str] = []
+    for ip in ips:
+        res = ctx.run(["ffuf", "-u", f"http://{ip}/", "-w", str(wl),
+                       "-H", f"Host: FUZZ.{ctx.domain}", "-fs", "0",
+                       "-mc", "200,301,302,401,403", "-ac", "-s", "-t",
+                       str(prof.ffuf_threads), "-timeout", "8"],
+                      f"vhost_{ip.replace('.', '_')}.txt", timeout=900)
+        if res.lines:
+            used.append("ffuf")
+            produced.append(f"vhost_{ip.replace('.', '_')}.txt")
+            found += [f"{ip} {line}" for line in read_lines(ctx.path(res.out_path.name), limit=200)]
+
+    if registry.available("hosthunter"):
+        write_lines(ctx.path(".hh_in.txt"), ips)
+        script = registry.get("hosthunter").path()
+        ctx.run(["python3", str(script), str(ctx.path(".hh_in.txt"))], "vhost_hosthunter.txt", timeout=600)
+        ctx.path(".hh_in.txt").unlink(missing_ok=True)
+        if ctx.path("vhost_hosthunter.txt").exists():
+            produced.append("vhost_hosthunter.txt"); used.append("hosthunter")
+            found += read_lines(ctx.path("vhost_hosthunter.txt"), limit=500)
+
+    write_lines(ctx.path("vhosts.txt"), sorted(set(found)))
+    return {"count": len(set(found)), "artifacts": produced + ["vhosts.txt"],
+            "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 7
+def phase7_urls(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    produced: list[str] = []
+    used: list[str] = []
+    alive = ctx.hosts("alive.txt")
+    if not alive:
+        alive = ctx.hosts("subs_all.txt", cap=ctx.caps["crawl_hosts"])
+    if not alive:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no live hosts — run phase 5"]}
+
+    # Built-in Wayback CDX harvest first: it covers the whole domain in one
+    # request and does not depend on a tool. gau/waybackurls hit third-party
+    # index hosts that are frequently blocked from a VPS (Common Crawl was
+    # unreachable here while web.archive.org answered fine).
+    harvest_dir = ctx.artifacts / "harvest"
+    if not ctx.dry_run:
+        harvest_dir.mkdir(exist_ok=True)
+    cdx_rows = 0
+    previous_cdx = read_lines(ctx.path("urls_cdx.txt")) if ctx.path("urls_cdx.txt").exists() else []
+    for url in (f"https://web.archive.org/cdx/search/cdx?url=*.{ctx.domain}"
+                "&matchType=domain&fl=original&collapse=urlkey&filter=statuscode:200"
+                "&limit=20000&output=json",
+                f"https://web.archive.org/cdx/search/cdx?url=*.{ctx.domain}"
+                "&fl=original&collapse=urlkey&limit=20000&output=json"):
+        ctx.run(["curl", "-fsSL", "--retry", "2", "--retry-all-errors",
+                 "--max-time", "180", url], "urls_cdx.json", timeout=240)
+        raw = ctx.path("urls_cdx.json")
+        if raw.exists() and raw.stat().st_size:
+            try:
+                rows = json.loads(raw.read_text(encoding="utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                rows = []
+            found = [str(row[0]).strip() for row in rows[1:]
+                     if isinstance(row, list) and row and str(row[0]).startswith("http")]
+            found = sorted({u for u in found if " " not in u})
+            if found and not ctx.dry_run:
+                # keep the raw response, timestamped, so a later run cannot
+                # destroy the only copy of this harvest
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                (harvest_dir / f"wayback-{stamp}.json").write_text(
+                    raw.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                # union with anything harvested before (never shrink)
+                merged_urls = sorted(set(previous_cdx) | set(found))[:60000]
+                write_lines(ctx.path("urls_cdx.txt"), merged_urls)
+                cdx_rows = len(found)
+                produced.append("urls_cdx.txt")
+                used.append(f"wayback CDX ({len(found)} new, {len(merged_urls)} total)")
+                break
+    if not cdx_rows:
+        if previous_cdx:
+            # keep the earlier harvest in the merge instead of dropping it
+            produced.append("urls_cdx.txt")
+            ctx.note(f"wayback CDX returned nothing this run — kept {len(previous_cdx)} "
+                     "URLs from the previous harvest")
+        elif not ctx.dry_run:
+            ctx.note("wayback CDX returned nothing — falling back to the archive tools")
+
+    # waybackurls/hakrawler walk one host at a time with no concurrency, so they
+    # only run when the CDX pass came back empty (or on a bounded slice).
+    archive_hosts = alive[:20]
+    write_lines(ctx.path(".hosts_in.txt"), archive_hosts)
+    hosts_in = ctx.path(".hosts_in.txt")
+
+    if not cdx_rows and registry.available("waybackurls"):
+        ctx.run(["waybackurls"], "urls_wayback.txt", stdin_path=hosts_in, timeout=420)
+        produced.append("urls_wayback.txt"); used.append(f"waybackurls ({len(archive_hosts)} hosts)")
+
+    if registry.available("gau") and not cdx_rows:
+        ctx.run(["gau", "--threads", str(max(5, prof.httpx_threads)), "--subs", ctx.domain],
+                "urls_gau.txt", timeout=420)
+        produced.append("urls_gau.txt"); used.append("gau")
+    if registry.available("gauplus"):
+        ctx.run(["gauplus", "-t", str(prof.httpx_threads)],
+                "urls_gauplus.txt", stdin_path=hosts_in, timeout=600)
+        produced.append("urls_gauplus.txt"); used.append("gauplus")
+    crawl_targets = alive[: ctx.caps["crawl_hosts"]]
+    if registry.available("katana") and crawl_targets:
+        write_lines(ctx.path(".katana_in.txt"), crawl_targets)
+        ctx.run(["katana", "-list", str(ctx.path(".katana_in.txt")),
+                 "-d", str(prof.katana_depth), "-c", str(prof.katana_concurrency),
+                 "-jc", "-silent", "-fs", "rdn", "-timeout", "10"],
+                "urls_katana.txt", timeout=1800)
+        ctx.path(".katana_in.txt").unlink(missing_ok=True)
+        produced.append("urls_katana.txt"); used.append("katana")
+    if registry.available("gospider") and ctx.deep:
+        write_lines(ctx.path(".gs_in.txt"), alive[: ctx.caps["crawl_hosts"]])
+        ctx.run(["gospider", "-S", str(ctx.path(".gs_in.txt")), "-t", "10",
+                 "-d", str(prof.katana_depth), "--js", "--sitemap", "--robots",
+                 "-q", "-o", str(ctx.artifacts / ".gospider")], None, timeout=1800)
+        ctx.path(".gs_in.txt").unlink(missing_ok=True)
+        out = []
+        for f in (ctx.artifacts / ".gospider").rglob("*"):
+            if f.is_file():
+                for line in read_lines(f):
+                    m = re.search(r"https?://\S+", line)
+                    if m:
+                        out.append(m.group(0))
+        write_lines(ctx.path("urls_gospider.txt"), sorted(set(out)))
+        if out:
+            produced.append("urls_gospider.txt"); used.append("gospider")
+    if registry.available("hakrawler"):
+        ctx.run(["hakrawler", "-subs", "-u", "-insecure"], "urls_hakrawler.txt",
+                stdin_path=hosts_in, timeout=600)
+        produced.append("urls_hakrawler.txt"); used.append("hakrawler")
+    hosts_in.unlink(missing_ok=True)
+
+    total = ctx.merge(produced, "urls_all.txt")
+    urls = read_lines(ctx.path("urls_all.txt"))
+    if ctx.dry_run:
+        return {"count": 0, "artifacts": produced, "tools": used,
+                "notes": list(ctx.notes) + ["dry run — no artifacts written"]}
+    keep, dropped = ctx.scope.filter_hosts([u.split("/")[2] for u in urls if "://" in u])
+    in_scope = set(keep)
+    urls = [u for u in urls if "://" in u and u.split("/")[2] in in_scope]
+    write_lines(ctx.path("urls_all.txt"), urls)
+    if dropped:
+        ctx.note(f"urls: dropped {dropped} out-of-scope hosts")
+
+    # Categorise with streaming greps (no big lists in memory).
+    written = []
+    for name, pattern in GREP_CATEGORIES.items():
+        regex = re.compile(pattern, re.I)
+        hits = [u for u in urls if regex.search(u)]
+        ctx.write(name, hits)
+        if hits:
+            written.append(name)
+    produced += written
+
+    js = [u for u in urls if re.search(r"\.js(\?|$)", u, re.I) and ".json" not in u.lower()]
+    ctx.write("js_urls.txt", sorted(set(js)))
+    produced.append("js_urls.txt")
+
+    params = [u for u in urls if "=" in u]
+    ctx.write("params.txt", params)
+    produced.append("params.txt")
+
+    if params and registry.available("arjun"):
+        # arjun sends a request per parameter guess per endpoint; on the light
+        # profile that is minutes for very little, so keep the sample small.
+        budget = min(ctx.caps["param_endpoints"], 4 if prof.name == "light" else 20)
+        sample = params[:budget]
+        write_lines(ctx.path(".arjun_in.txt"), sample)
+        res = ctx.run(["arjun", "-i", str(ctx.path(".arjun_in.txt")), "-oT",
+                       str(ctx.path("arjun_params.txt")), "-q", "-t",
+                       str(max(5, prof.ffuf_threads))],
+                      None, timeout=300 if prof.name == "light" else 900)
+        if res.timed_out:
+            ctx.note(f"arjun timed out after {budget} endpoints — rerun phase 7 "
+                     "with --deep for the full parameter sweep")
+        ctx.path(".arjun_in.txt").unlink(missing_ok=True)
+        if ctx.path("arjun_params.txt").exists():
+            produced.append("arjun_params.txt"); used.append("arjun")
+
+    return {"count": len(urls), "artifacts": produced, "tools": used,
+            "notes": [f"categories: {', '.join(written) or 'none'}"] + list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 8
+def phase8_js(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    produced: list[str] = []
+    used: list[str] = []
+    js_urls = read_lines(ctx.path("js_urls.txt"))
+    if not js_urls:
+        js_urls = [u for u in read_lines(ctx.path("urls_all.txt"))
+                   if re.search(r"\.js(\?|$)", u, re.I)]
+    if not js_urls:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no JS URLs — run phase 7 first"]}
+
+    # Cloudflare challenge scripts and query-string variants flood this list
+    # (a 295-host run produced 28 near-identical /cdn-cgi/ URLs), and each
+    # variant would be downloaded and scanned separately.
+    def _js_key(url: str) -> str:
+        return re.sub(r"[?#].*$", "", url.strip())
+
+    seen_keys: set[str] = set()
+    clean_js: list[str] = []
+    skipped_cdn = 0
+    for raw in js_urls:
+        url = raw.split("#", 1)[0].strip()
+        if not re.match(r"^https?://", url, re.I):
+            continue
+        if "/cdn-cgi/" in url or "ray=" in url:
+            skipped_cdn += 1
+            continue
+        key = _js_key(url)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        clean_js.append(url)
+    if skipped_cdn:
+        ctx.note(f"skipped {skipped_cdn} Cloudflare challenge/CDN URLs")
+    js_urls = clean_js[: ctx.caps["httpx_hosts"]]
+
+    ctx.write("js_files.txt", js_urls)
+    js_in = ctx.path("js_files.txt")
+
+    if registry.available("subjs"):
+        ctx.run(["subjs"], "js_subjs.txt", stdin_path=js_in, timeout=900)
+        extra = read_lines(ctx.path("js_subjs.txt"))
+        if extra:
+            merged = sorted(set(js_urls) | set(extra))
+            ctx.write("js_files.txt", merged)
+            js_urls = merged
+            produced.append("js_subjs.txt"); used.append("subjs")
+
+    # Download a bounded sample and scan locally (jsluice/jsleak need content).
+    dl_dir = ctx.artifacts / "js_downloads"
+    dl_dir.mkdir(exist_ok=True)
+    limit = ctx.caps["js_downloads"]
+    downloaded = 0
+    for url in js_urls[:limit]:
+        # strip the query before deriving a filename so ?v=1 / ?v=2 collapse
+        stem = re.sub(r"[?#].*$", "", url.split("//", 1)[-1])
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)[:150]
+        target = dl_dir / (name if name.endswith(".js") else name + ".js")
+        if target.exists():
+            downloaded += 1
+            continue
+        res = ctx.run(["curl", "-fsSL", "--max-time", "15", "--max-filesize", "3000000", url],
+                      str(target.relative_to(ctx.artifacts)), timeout=25)
+        if res.ok and target.exists() and target.stat().st_size:
+            downloaded += 1
+    if downloaded:
+        produced.append("js_downloads/")
+        ctx.note(f"downloaded {downloaded} JS files (cap {limit})")
+
+    if downloaded and registry.available("jsluice"):
+        # jsluice takes files (or stdin) — handing it a directory errors out
+        # with "read <dir>: is a directory" and silently produced nothing.
+        js_files_local = sorted(p for p in dl_dir.glob("*.js") if p.is_file())[:limit]
+        for mode, artifact in (("secrets", "js_jsluice_secrets.txt"),
+                               ("urls", "js_jsluice_urls.txt")):
+            if not js_files_local:
+                break
+            ctx.run(["jsluice", mode, *map(str, js_files_local)], artifact, timeout=600)
+            if not ctx.dry_run and ctx.path(artifact).exists():
+                produced.append(artifact)
+        used.append(f"jsluice ({len(js_files_local)} files)")
+
+    if registry.available("jsleak"):
+        # jsleak re-fetches every URL it is given; 80 URLs at 5 workers took six
+        # minutes, and jsluice already had the local copies.
+        write_lines(ctx.path(".jsleak_in.txt"), js_urls[: min(limit, 20)])
+        ctx.run(["jsleak", "-s", "-l", "-k", "-c", str(max(5, prof.katana_concurrency))],
+                "js_jsleak.txt", stdin_path=ctx.path(".jsleak_in.txt"), timeout=300)
+        ctx.path(".jsleak_in.txt").unlink(missing_ok=True)
+        if not ctx.dry_run and ctx.path("js_jsleak.txt").exists():
+            produced.append("js_jsleak.txt"); used.append("jsleak")
+
+    if registry.available("mantra") and ctx.deep:
+        ctx.run(["mantra"], "js_mantra.txt", stdin_path=js_in, timeout=900)
+        produced.append("js_mantra.txt"); used.append("mantra")
+
+    # Source maps: cheap, high value when present.
+    maps = [u for u in js_urls[:limit] if u.endswith(".js")]
+    if maps and registry.available("curl"):
+        map_hits = []
+        for url in maps[:40]:
+            candidate = url + ".map"
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate)[-120:]
+            res = ctx.run(["curl", "-fsSL", "--max-time", "10", "--max-filesize", "5000000",
+                           "-o", str(dl_dir / safe), candidate], None, timeout=20)
+            if res.ok:
+                map_hits.append(candidate)
+        write_lines(ctx.path("js_sourcemaps.txt"), map_hits)
+        if map_hits:
+            produced.append("js_sourcemaps.txt")
+            ctx.note(f"{len(map_hits)} source maps reachable — recover source with `sourcesContent`")
+
+    # Regex sweep over everything downloaded, plus the skill-exported secrets file.
+    secrets: list[str] = []
+    files = [dl_dir / f.name for f in dl_dir.glob("*.js")][:limit] if dl_dir.exists() else []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for pattern, label in SECRET_PATTERNS:
+            for m in re.finditer(pattern, text):
+                snippet = m.group(0)[:200].replace("\n", " ")
+                secrets.append(f"{path.name}\t{label}\t{snippet}")
+    # Fold in what the JS tools found: jsluice's JSONL and jsleak's
+    # "[+] Found link/secret: [...]" lines used to sit in artifacts nobody read,
+    # so secrets.txt stayed empty and the links were thrown away.
+    jsleak_links: list[str] = []
+    if not ctx.dry_run:
+        if ctx.path("js_jsluice_secrets.txt").exists():
+            secrets += parse_jsluice(ctx.path("js_jsluice_secrets.txt"))
+        if ctx.path("js_jsleak.txt").exists():
+            jsleak_links, leaked = parse_jsleak(ctx.path("js_jsleak.txt"))
+            secrets += leaked
+            if jsleak_links:
+                keep_links, _ = ctx.scope.filter_hosts(
+                    [u.split("/")[2] for u in jsleak_links if "://" in u])
+                allowed = set(keep_links)
+                cleaned = sorted({u for u in jsleak_links
+                                  if "://" in u and u.split("/")[2] in allowed})
+                ctx.write("js_links.txt", cleaned)
+                if cleaned:
+                    produced.append("js_links.txt")
+                    ctx.note(f"{len(cleaned)} URLs extracted from JS files")
+
+    all_secrets = sorted(set(secrets))
+    ctx.write("secrets.txt", all_secrets)
+    produced.append("secrets.txt")
+    if all_secrets:
+        ctx.note(f"{len(all_secrets)} secret candidates — confirm each before reporting")
+
+    if files and registry.available("trufflehog"):
+        ctx.run(["trufflehog", "filesystem", str(dl_dir), "--no-update", "--json",
+                 "--concurrency", str(max(1, prof.katana_concurrency // 2))],
+                "secrets_trufflehog.jsonl", timeout=1800)
+        if ctx.path("secrets_trufflehog.jsonl").exists():
+            produced.append("secrets_trufflehog.jsonl"); used.append("trufflehog")
+
+    if all_secrets:
+        ctx.note(f"{len(all_secrets)} secret candidates — confirm each before reporting")
+    return {"count": len(all_secrets), "artifacts": produced, "tools": used,
+            "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 9
+def phase9_dirs(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    wl = ctx.wl("web")
+    produced: list[str] = []
+    used: list[str] = []
+    alive = ctx.hosts("alive.txt")
+    if not alive or wl is None:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["need alive hosts + a web wordlist"]}
+
+    targets = alive[: ctx.caps["dir_hosts"]]
+    if len(alive) > len(targets):
+        ctx.note(f"dir scan limited to {len(targets)} of {len(alive)} live hosts "
+                 "(raise with --deep or --max-dir-hosts)")
+
+    if registry.available("feroxbuster"):
+        write_lines(ctx.path(".fe_in.txt"), targets)
+        # --silent keeps stdout to discovered URLs only. Using --output instead
+        # wrote feroxbuster's config banner + status-decorated lines into the
+        # artifact, and phase 9 then counted 4,629 "directories" that were a
+        # YAML dump.
+        res = ctx.run(["feroxbuster", "--stdin", "-w", str(wl), "-t", str(prof.ffuf_threads),
+                       "-d", "2", "-k", "--silent", "--no-state",
+                       "-x", "php,html,json,js,txt,bak,old,zip,tar,gz"],
+                      "dirs_ferox.txt", stdin_path=ctx.path(".fe_in.txt"), timeout=2400)
+        ctx.path(".fe_in.txt").unlink(missing_ok=True)
+        if not ctx.dry_run and res.ok and ctx.path("dirs_ferox.txt").exists():
+            urls = [line.strip() for line in read_lines(ctx.path("dirs_ferox.txt"))
+                    if line.strip().startswith("http")]
+            write_lines(ctx.path("dirs_ferox.txt"), sorted(set(urls)))
+            produced.append("dirs_ferox.txt")
+            used.append(f"feroxbuster ({len(set(urls))} paths)")
+    elif registry.available("ffuf"):
+        for host in targets:
+            host_key = re.sub(r"[^A-Za-z0-9._-]+", "_", host)[-80:]
+            ctx.run(["ffuf", "-u", f"{host.rstrip('/')}/FUZZ", "-w", str(wl),
+                     "-mc", "200,204,301,302,307,401,403", "-ac", "-fc", "404",
+                     "-t", str(prof.ffuf_threads), "-timeout", "8", "-s"],
+                    f"dirs_{host_key}.txt", timeout=1200)
+            if not ctx.dry_run and ctx.path(f"dirs_{host_key}.txt").exists():
+                produced.append(f"dirs_{host_key}.txt")
+        used.append("ffuf")
+
+    backups_before = {p.name for p in ctx.artifacts.glob("backup_*.txt")}
+    if registry.available("bfac"):
+        for host in targets[:3]:
+            # bfac 1.4 takes -level (one dash) and has no --no-colors; both
+            # mistakes made argparse exit 2 before it ever sent a request.
+            ctx.run(["bfac", "-u", host, "-level", "3",
+                     "--exclude-status-codes", "404,500"],
+                    f"backup_{re.sub(r'[^A-Za-z0-9.-]+', '_', host)[-60:]}.txt", timeout=900)
+        used.append("bfac")
+        # only the files this run created — a glob would re-add stale results
+        if not ctx.dry_run:
+            produced += [p.name for p in ctx.artifacts.glob("backup_*.txt")
+                         if p.name not in backups_before]
+
+    if registry.available("roboxtractor"):
+        write_lines(ctx.path(".rb_in.txt"), targets[:5])
+        ctx.run(["roboxtractor", "-m", "1", "-wb"], "robots_history.txt",
+                stdin_path=ctx.path(".rb_in.txt"), timeout=600)
+        ctx.path(".rb_in.txt").unlink(missing_ok=True)
+        if not ctx.dry_run and ctx.path("robots_history.txt").exists():
+            produced.append("robots_history.txt"); used.append("roboxtractor")
+
+    if registry.available("github-endpoints") and os.environ.get("GITHUB_TOKEN"):
+        ctx.run(["github-endpoints", "-q", "-k", "-d", ctx.domain,
+                 "-t", os.environ["GITHUB_TOKEN"]], "github_endpoints.txt", timeout=900)
+        if not ctx.dry_run and ctx.path("github_endpoints.txt").exists():
+            produced.append("github_endpoints.txt"); used.append("github-endpoints")
+
+    # Consolidate into dirs.txt
+    hits: set[str] = set()
+    for name in produced:
+        if not name.endswith(".txt") or name.startswith("backup_"):
+            continue
+        # read fully: a feroxbuster run on one host is >100k lines, and the old
+        # 5,000-line cap silently truncated dirs.txt
+        for line in read_lines(ctx.path(name)):
+            if line.startswith("http"):
+                hits.add(line.strip())
+    if len(hits) > 50000:
+        ctx.note(f"dirs.txt truncated to 50,000 of {len(hits)} paths")
+        hits = set(sorted(hits)[:50000])
+    # urls_sensitive.txt is a phase-7 classification, not a directory finding:
+    # merging it here inflated dirs.txt (4,629 "dirs" that were archive URLs).
+    ctx.write("dirs.txt", sorted(hits))
+    return {"count": len(hits), "artifacts": produced + ["dirs.txt"], "tools": used,
+            "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 10
+def phase10_source(ctx: Ctx) -> dict:
+    produced: list[str] = []
+    used: list[str] = []
+    token = os.environ.get("GITHUB_TOKEN")
+    org = root_domain(ctx.domain).split(".")[0]
+
+    if not token:
+        ctx.note("no GITHUB_TOKEN — GitHub dorking and trufflehog-org skipped; "
+                 "add it under Settings → Provider API keys")
+    else:
+        if registry.available("gitdorker"):
+            script = registry.get("gitdorker").path()
+            ctx.run(["python3", str(script), "-tf", token, "-q", ctx.domain,
+                     "-d", "dorks/medium_dorks.txt"], "gitdorker.txt", timeout=1200)
+            if ctx.path("gitdorker.txt").exists():
+                produced.append("gitdorker.txt"); used.append("gitdorker")
+        if registry.available("trufflehog"):
+            ctx.run(["trufflehog", "github", f"--org={org}", f"--token={token}",
+                     "--only-verified", "--json", "--concurrency", "2"],
+                    "github_secrets.jsonl", timeout=2400)
+            if ctx.path("github_secrets.jsonl").exists():
+                produced.append("github_secrets.jsonl"); used.append("trufflehog")
+
+    if registry.available("metafinder"):
+        docs_dir = ctx.path("metafinder_docs")
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        ctx.run(["metafinder", "-d", ctx.domain, "-l", "5",
+                 "-o", str(docs_dir), "-go", "-bi", "-ba"],
+                None, timeout=1200)
+        found_docs = [p for p in docs_dir.rglob("*") if p.is_file()]
+        if found_docs:
+            write_lines(ctx.path("metadata.txt"), [str(p.relative_to(docs_dir))
+                                                   for p in found_docs])
+            produced.append("metadata.txt")
+            used.append(f"metafinder ({len(found_docs)} documents)")
+        else:
+            ctx.note("metafinder returned no documents (search engines rate-limit it)")
+
+    if registry.available("shhgit"):
+        ctx.note("shhgit is a continuous monitor; run `shhgit --search-query '...'` in its own shell")
+
+    return {"count": len(produced), "artifacts": produced, "tools": used,
+            "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 11
+def phase11_ports(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    produced: list[str] = []
+    used: list[str] = []
+    ips = read_lines(ctx.path("infra_ips.txt"))
+    if not ips:
+        hosts = read_lines(ctx.path("alive.txt"))
+        ips = sorted({normalise(u.split("//", 1)[-1]) for u in hosts})
+        ips = [i for i in ips if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", i)]
+    if not ips:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no IPs to scan — run phase 3 (infra) or phase 5 (alive)"]}
+
+    targets = ips[: ctx.caps["ports_ips"]]
+    write_lines(ctx.path(".naabu_in.txt"), targets)
+    if registry.available("naabu"):
+        ctx.run(["naabu", "-list", str(ctx.path(".naabu_in.txt")), "-top-ports", "1000",
+                 "-exclude-ports", "80,443", "-rate", str(prof.naabu_rate),
+                 "-silent", "-no-color"],
+                "ports_open.txt", timeout=2400)
+        produced.append("ports_open.txt"); used.append("naabu")
+    else:
+        ctx.note("naabu missing — falling back to nmap top-100")
+        ctx.run(["nmap", "-Pn", "-T3", "--top-ports", "100", "-iL",
+                 str(ctx.path(".naabu_in.txt")), "-oG", str(ctx.path("ports_open.txt"))],
+                None, timeout=2400)
+        produced.append("ports_open.txt"); used.append("nmap")
+    ctx.path(".naabu_in.txt").unlink(missing_ok=True)
+
+    # Version scan only on hosts that actually showed something.
+    if registry.available("nmap"):
+        open_lines = read_lines(ctx.path("ports_open.txt"), limit=2000)
+        per_host: dict[str, list[str]] = {}
+        for line in open_lines:
+            m = re.match(r"(.+?):(\d+)", line)
+            if m:
+                per_host.setdefault(m.group(1), []).append(m.group(2))
+        hosts = sorted(per_host)[: ctx.caps["nmap_hosts"]]
+        if hosts:
+            write_lines(ctx.path(".nmap_in.txt"), hosts)
+            ctx.run(["nmap", "-sV", "-Pn", "-T3", "--version-light", "-iL",
+                     str(ctx.path(".nmap_in.txt")), "-oN", str(ctx.path("nmap_versions.txt"))],
+                    None, timeout=2400)
+            ctx.path(".nmap_in.txt").unlink(missing_ok=True)
+            produced.append("nmap_versions.txt"); used.append("nmap")
+
+    return {"count": count_lines(ctx.path("ports_open.txt")), "artifacts": produced,
+            "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 12
+def phase12_vuln(ctx: Ctx) -> dict:
+    prof = ctx.gov.profile
+    produced: list[str] = []
+    used: list[str] = []
+    hosts = ctx.hosts("alive.txt") or ctx.hosts("subs_all.txt")
+    if not hosts:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no live hosts to scan"]}
+
+    targets = hosts[: ctx.caps["nuclei_hosts"]]
+    write_lines(ctx.path(".nuclei_in.txt"), targets)
+    if registry.available("nuclei"):
+        ctx.run(["nuclei", "-list", str(ctx.path(".nuclei_in.txt")),
+                 "-severity", "critical,high,medium", "-rl", str(prof.nuclei_rate),
+                 "-c", str(prof.nuclei_bulk), "-bs", str(prof.nuclei_bulk * 2),
+                 "-H", "X-Forwarded-For: 127.0.0.1", "-silent", "-no-color",
+                 "-stats", "-stats-interval", "60",
+                 "-o", str(ctx.path("nuclei.txt"))],
+                None, timeout=3600)
+        produced.append("nuclei.txt"); used.append("nuclei")
+        ctx.run(["nuclei", "-list", str(ctx.path(".nuclei_in.txt")),
+                 "-t", "http/exposures/", "-rl", str(prof.nuclei_rate), "-silent",
+                 "-no-color", "-o", str(ctx.path("nuclei_exposures.txt"))],
+                None, timeout=1800)
+        if ctx.path("nuclei_exposures.txt").exists():
+            produced.append("nuclei_exposures.txt")
+    else:
+        ctx.note("nuclei missing — no template scanning")
+    ctx.path(".nuclei_in.txt").unlink(missing_ok=True)
+
+    if ctx.inject:
+        params = read_lines(ctx.path("param_fuzz.txt")) or read_lines(ctx.path("params.txt"))
+        write_lines(ctx.path("param_fuzz.txt"),
+                    [p if "FUZZ" in p else re.sub(r"=([^&]+)", "=FUZZ", p) for p in params])
+        sample = read_lines(ctx.path("param_fuzz.txt"), limit=5)
+        if sample and registry.available("sqlmap"):
+            for i, url in enumerate(sample):
+                ctx.run(["sqlmap", "-u", url.replace("FUZZ", "1"), "--batch",
+                         "--random-agent", "--level", "1", "--risk", "1",
+                         "--threads", "1", "--output-dir", str(ctx.eng.logs / "sqlmap"),
+                         "--flush-session", "--smart"],
+                        f"sqlmap_{i}.txt", timeout=1200)
+            used.append("sqlmap"); produced += [f"sqlmap_{i}.txt" for i in range(len(sample))
+                                                if ctx.path(f"sqlmap_{i}.txt").exists()]
+        if sample and registry.available("dalfox"):
+            write_lines(ctx.path(".dalfox_in.txt"), sample)
+            ctx.run(["dalfox", "file", str(ctx.path(".dalfox_in.txt")), "--silence",
+                     "--worker", str(max(1, prof.katana_concurrency // 2)),
+                     "-o", str(ctx.path("dalfox.txt"))], None, timeout=1200)
+            ctx.path(".dalfox_in.txt").unlink(missing_ok=True)
+            if ctx.path("dalfox.txt").exists():
+                produced.append("dalfox.txt"); used.append("dalfox")
+    else:
+        ctx.note("injection testing skipped: needs explicit --inject (writes payloads to the target)")
+
+    findings = count_lines(ctx.path("nuclei.txt")) if ctx.path("nuclei.txt").exists() else 0
+    return {"count": findings, "artifacts": produced, "tools": used, "notes": list(ctx.notes)}
+
+
+# ------------------------------------------------------------------ phase 13
+def phase13_takeover(ctx: Ctx) -> dict:
+    produced: list[str] = []
+    used: list[str] = []
+    subs = ctx.hosts("subs_all.txt", cap=ctx.caps["takeover_hosts"])
+    if not subs:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["no subdomains — run phases 1-2 first"]}
+
+    write_lines(ctx.path(".subs_all_in.txt"), subs)
+    if registry.available("subzy"):
+        ctx.run(["subzy", "run", "--targets", str(ctx.path(".subs_all_in.txt")),
+                 "--hide_fails", "--vuln", "--concurrency", "10"],
+                "takeover_subzy.txt", timeout=1800)
+        produced.append("takeover_subzy.txt"); used.append("subzy")
+
+    if registry.available("dnsx"):
+        ctx.run(["dnsx", "-cname", "-silent", "-resp", "-t", str(ctx.gov.profile.httpx_threads)],
+                "dns_cnames.txt", stdin_path=ctx.path(".subs_all_in.txt"), timeout=1200)
+        produced.append("dns_cnames.txt"); used.append("dnsx -cname")
+    ctx.path(".subs_all_in.txt").unlink(missing_ok=True)
+
+    # Fingerprint known dangling providers from the CNAME dump.
+    candidates = []
+    for line in read_lines(ctx.path("dns_cnames.txt"), limit=8000):
+        low = line.lower()
+        for suffix, provider in TAKEOVER_FINGERPRINTS.items():
+            if suffix in low:
+                candidates.append(f"{line}\t{provider}")
+                break
+    write_lines(ctx.path("takeover_candidates.txt"), sorted(set(candidates)))
+    produced.append("takeover_candidates.txt")
+
+    if candidates:
+        ctx.note(f"{len(set(candidates))} CNAMEs point at claimable providers — "
+                 "confirm each with `dig <host> CNAME` and check for a live service")
+        ctx.note("NOT claimed automatically: registering a third-party bucket/app is out of "
+                 "bounds for recon; report the dangling CNAME instead")
+
+    return {"count": len(set(candidates)), "artifacts": produced, "tools": used,
+            "notes": list(ctx.notes)}
+
+
+def _scoped_urls(ctx: Ctx, name: str, cap: int = 200_000) -> tuple[list[str], int]:
+    """Keep full URLs whose host is in scope, deduped, plus a dropped count.
+
+    The scope check runs on the normalised host; the *returned* value is the original
+    line, so tools still receive scheme, path and query.
+    """
+    kept: list[str] = []
+    seen: set[str] = set()
+    dropped = 0
+    for line in read_lines(ctx.path(name), limit=cap):
+        try:
+            host = normalise(line)
+        except ValueError:
+            dropped += 1
+            continue
+        if not ctx.scope.allows(host):
+            dropped += 1
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        kept.append(line)
+    return kept, dropped
+
+
+def _count_findings(path: Path, markers: tuple[str, ...]) -> int:
+    """Findings in one tool's artifact.
+
+    Banner-heavy tools (sqlmap) print an ASCII banner and a progress log even when
+    nothing is found; counting non-blank lines once reported 88 "hits" on a clean
+    target. A tool may therefore declare the lines that mean a finding.
+    """
+    if not path.exists():
+        return 0
+    noisy = ("error", "warning:", "traceback", "usage:")
+    if not markers:
+        return sum(1 for line in read_lines(path, limit=20_000)
+                   if line.strip() and not line.strip().lower().startswith(noisy))
+    return sum(1 for line in read_lines(path, limit=20_000)
+               if any(marker.lower() in line.lower() for marker in markers))
+
+
+def _run_tool(ctx: Ctx, tool, endpoints: list[str], in_file: Path) -> str | None:
+    """Invoke one catalogue tool against the endpoint set. Returns its artifact name.
+
+    Independent of every other tool: no shared state, no ordering requirement, its own
+    artifact file. That is what lets the dashboard run any single tool on its own.
+    """
+    binary = tool.bins[0] if tool.bins else ""
+    if not binary or not registry.available(binary):
+        return None
+    out = f"attack_{tool.section}_{tool.key}.txt"
+    template = list(tool.recipe or ())
+
+    if tool.mode == "urls":
+        argv = [part.replace("{urls}", str(in_file)) for part in template]
+        ctx.run(argv, out, timeout=1200)
+    elif tool.mode == "dir":
+        target = ctx.artifacts / f"{tool.key}_dump"
+        argv = [part.replace("{url}", endpoints[0]).replace("{dir}", str(target))
+                for part in template]
+        ctx.run(argv, out, timeout=900)
+    else:                                     # one URL per invocation, appended
+        for url in endpoints[:8]:
+            try:
+                host = normalise(url)          # snallygaster-style tools want a hostname
+            except ValueError:
+                host = url
+            argv = [part.replace("{url}", url).replace("{host}", host)
+                    for part in template]
+            ctx.run(argv, out, timeout=300, append=True)
+    return out
+
+
+def run_attack_tool(ctx: Ctx, key: str, target: str | None = None) -> dict:
+    """Run ONE attack tool, on its own, against the engagement or a single target.
+
+    Raises ``KeyError`` for an unknown tool, ``ValueError`` for a tool whose flags are
+    unverified, ``RuntimeError`` when its binary is not installed, and
+    ``OutOfScope`` when an explicit target is outside the engagement's scope.
+    """
+    tool = attack_set.TOOLS.get(key)
+    if tool is None:
+        raise KeyError(f"unknown attack tool {key!r}")
+    if not tool.runnable:
+        raise ValueError(f"{tool.name} has no verified invocation — run it by hand")
+    binary = tool.bins[0] if tool.bins else ""
+    if not binary or not registry.available(binary):
+        raise RuntimeError(f"{tool.name} is not installed ({binary or 'no binary'})")
+
+    if target:
+        target = target.strip()
+        try:
+            host = normalise(target)
+        except ValueError as exc:
+            raise ValueError(f"not a usable target: {target!r}") from exc
+        ctx.scope.require(host)                # raises OutOfScope
+        endpoints = [target]
+    else:
+        source = "params.txt" if ctx.path("params.txt").exists() else "urls_all.txt"
+        endpoints, dropped = _scoped_urls(ctx, source)
+        endpoints = endpoints[: int(ctx.caps["attack_endpoints"])]
+        if dropped:
+            ctx.note(f"{source}: dropped {dropped} out-of-scope entries")
+        if not endpoints:
+            return {"count": 0, "artifacts": [], "tools": [],
+                    "notes": [f"no endpoints — run phase 7 first (looked in {source})"]}
+
+    in_file = ctx.path(".attack_in.txt")
+    write_lines(in_file, endpoints)
+    try:
+        out = _run_tool(ctx, tool, endpoints, in_file)
+    finally:
+        in_file.unlink(missing_ok=True)
+
+    if out is None:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": [f"{tool.name} is not installed"]}
+    return {"count": _count_findings(ctx.path(out), tool.markers),
+            "artifacts": [out], "tools": [tool.key], "notes": list(ctx.notes)}
+
+
+def phase14_attack(ctx: Ctx) -> dict:
+    """Point the per-class attack tools at the endpoint list.
+
+    Recon stops at "here is the surface"; this phase is the Ars0n-framework step that
+    runs the class-specific tools against it. It is active-gated upstream (every tool
+    here sends payloads) and capped here: ``attack_endpoints`` endpoints, one bounded
+    invocation per tool, so a 40k-URL corpus cannot turn one click into an all-night
+    scan.
+
+    Each tool runs through :func:`_run_tool`, the same path a single-tool run uses, so
+    "run just this one" and "sweep every class" can never diverge. A tool with no
+    verified recipe is skipped by name rather than invoked with guessed flags.
+    """
+    produced: list[tuple[str, tuple[str, ...]]] = []
+    used: list[str] = []
+    skipped: list[str] = []
+
+    source = "params.txt" if ctx.path("params.txt").exists() else "urls_all.txt"
+    # URL-level filtering: ctx.hosts() reduces a URL corpus to bare hostnames, which
+    # is right for DNS work and wrong here — every tool in this phase needs the full
+    # URL with its path and query string.
+    endpoints, dropped = _scoped_urls(ctx, source)
+    endpoints = endpoints[: int(ctx.caps["attack_endpoints"])]
+    if dropped:
+        ctx.note(f"{source}: dropped {dropped} out-of-scope entries")
+    if not endpoints:
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": [f"no endpoints — run phase 7 first (looked in {source})"]}
+
+    in_file = ctx.path(".attack_in.txt")
+    write_lines(in_file, endpoints)
+
+    for section_key, _title in attack_set.SECTIONS:
+        for tool in attack_set.tools_for(section_key):
+            if not tool.runnable:
+                continue
+            out = _run_tool(ctx, tool, endpoints, in_file)
+            if out is None:
+                skipped.append(tool.key)
+                continue
+            produced.append((out, tool.markers))
+            used.append(tool.key)
+
+    in_file.unlink(missing_ok=True)
+
+    if skipped:
+        ctx.note(f"{len(skipped)} attack tool(s) not installed: {', '.join(sorted(set(skipped)))}")
+    count = sum(_count_findings(ctx.path(name), markers) for name, markers in produced)
+    if not used:
+        ctx.note("no runnable attack tool is installed — `reconx install --missing` lists them")
+
+    return {"count": count, "artifacts": [name for name, _ in produced], "tools": used,
+            "notes": list(ctx.notes)}
+
+
+DISPATCH = {
+    1: phase1_passive, 2: phase2_active, 3: phase3_infra, 4: phase4_origin,
+    5: phase5_alive, 6: phase6_vhost, 7: phase7_urls, 8: phase8_js,
+    9: phase9_dirs, 10: phase10_source, 11: phase11_ports, 12: phase12_vuln,
+    13: phase13_takeover, 14: phase14_attack,
+}
+
+ACTIVE_PHASES = tuple(n for n, m in PHASES.items() if m["active"])
+PASSIVE_PHASES = tuple(n for n, m in PHASES.items() if not m["active"])
+
+
+def run_phase(ctx: Ctx, number: int) -> dict:
+    """Execute one phase with bookkeeping. Never raises for tool failure."""
+    if number not in DISPATCH:
+        raise ValueError(f"unknown phase {number}; expected 1-13")
+    if PHASES[number]["active"] and not (ctx.active or ctx.runner.dry_run):
+        ctx.eng.set_phase(number, "skipped", reason="needs --active")
+        return {"status": "skipped", "reason": "phase brute-forces/scan the target; pass --active",
+                "count": 0, "artifacts": [], "tools": [], "notes": [], "elapsed_s": 0.0,
+                "phase": number, "name": PHASES[number]["name"]}
+
+    ctx.eng.set_phase(number, "running")
+    t0 = time.time()
+    try:
+        result = DISPATCH[number](ctx)
+        status = "done"
+    except Exception as exc:  # noqa: BLE001 - phase isolation is the point
+        result = {"count": 0, "artifacts": [], "tools": [],
+                  "notes": [f"phase failed: {type(exc).__name__}: {exc}"]}
+        status = "failed"
+    elapsed = round(time.time() - t0, 1)
+    result.update({"status": status, "elapsed_s": elapsed, "phase": number,
+                   "name": PHASES[number]["name"]})
+    ctx.eng.set_phase(number, status, elapsed_s=elapsed,
+                      counts={"count": result.get("count", 0)},
+                      tools=result.get("tools", []),
+                      notes=result.get("notes", [])[:20])
+    return result

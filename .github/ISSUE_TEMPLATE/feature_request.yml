@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest a phase, tool, integration or UI change
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you unable to do today? Describe the situation, not the solution.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - phases / tools
+        - dashboard UI
+        - browser extension
+        - scope or governor
+        - reporting / export
+        - docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints to keep in mind
+      description: |
+        The project holds a few non-negotiables: stdlib-only Python, scope enforced in
+        code, every tool optional with a declared fallback, and it has to stay usable on
+        2 cores / 8 GB. Note anything relevant here.

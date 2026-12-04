@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "reconx capture",
+  "version": "0.19.0",
+  "description": "Capture the pages and XHR endpoints you browse and send them to a reconx engagement on your server.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "webRequest",
+    "alarms",
+    "proxy"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "reconx capture"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "reconx-capture@reconx.local",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": [
+          "browsingActivity",
+          "websiteContent"
+        ]
+      }
+    }
+  }
+}

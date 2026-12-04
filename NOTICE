@@ -1,0 +1,12 @@
+reconx
+Copyright 2026 donuthana
+
+This product includes software developed by the reconx project.
+
+Portions of the tool catalogue describe third-party reconnaissance and security tools,
+each distributed under its own license by its respective authors. reconx installs and
+invokes those tools; it does not redistribute them. Their names are used descriptively
+and no trademark rights are claimed.
+
+Wordlists under reconx/assets/wordlists/ are derived from public wordlist collections;
+see the header of each file for its origin.

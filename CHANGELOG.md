@@ -1,0 +1,237 @@
+# Changelog
+
+All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+versions follow [SemVer](https://semver.org/).
+
+## [0.19.0]
+
+### Added
+- Install missing tools per workflow round: `reconx install --round 1 --round 3-5` and
+  `--workflow` (rounds 1-11); the dashboard's Workflow view grows an "Install missing (n)"
+  button on every round that lacks tools, one per attack section, and a header-level
+  "Install all missing".
+- `GET /api/install/plan` returns what is missing, grouped by round and by attack section,
+  with the exact command per tool; `POST /api/install` starts the installs in the
+  background, streaming progress into the same running indicator and event stream as a
+  recon run (one job at a time).
+- `registry.installable()` separates "has a recipe" from "has a registry entry", so
+  `crt.sh` (a phase that shells out to curl) is never offered as an install.
+
+## [0.18.2]
+
+### Added
+- `reconx serve --detach` runs the dashboard in the background, waits until the port
+  actually accepts a connection, then prints the URL, the pid and the log path.
+- `reconx serve --status` says whether anything is listening (and shows the pid file);
+  `reconx serve --stop` ends a detached instance. State lives under `RECONX_HOME`.
+
+## [0.18.1]
+
+### Fixed
+- `reconx serve --open` no longer fails silently when the desktop has no browser opener
+  (minimal Arch installs without `xdg-utils`): it tries `xdg-open`, `gio open`,
+  `sensible-browser` and `x-www-browser`, then prints the URL to open by hand.
+- A busy port prints `port N is already in use` with `ss` and `--port` hints instead of a
+  traceback; a privileged port explains that it needs root. Both exit with status 2.
+
+## [0.18.0]
+
+### Added
+- `deps.sh`: a standalone dependency installer — system packages plus the Rust and Node
+  toolchains that source-built tools need. Flags: `--tools`, `--attack`, `--all`,
+  `--list` (show the plan for this distribution), `--check` (what is present/missing),
+  `--user`, `--dry-run`.
+- `install.sh` now delegates the package step to `deps.sh`, so package names live in one
+  place and cannot drift between the two scripts.
+
+### Changed
+- README, INSTALL.md and WALKTHROUGH.md document the split: `deps.sh` for dependencies,
+  `install.sh` for the framework.
+
+## [0.17.2]
+
+### Added
+- `WALKTHROUGH.md`: an 11-step first-install guide with the expected output at each step,
+  the exact Arch/openSUSE pipx package names, and a troubleshooting table keyed to the
+  real error strings.
+
+### Fixed
+- The Arch package list asked for `pipx`; Arch names it **`python-pipx`**, which is why
+  `pacman` answered `target not found: pipx` on a healthy system. openSUSE's versioned
+  name (`python313-pipx`) is handled the same way.
+
+## [0.17.1]
+
+### Fixed
+- `install.sh` no longer aborts when one package name is unavailable. Field case: Arch
+  answered `target not found: pipx` and `set -e` killed the script before anything was
+  installed. The batch call now captures its status, retries each package individually,
+  reports what is missing and continues.
+- `pipx` is bootstrapped with `pip` when the distribution has no package for it, and the
+  install still completes via `pip --user` when that fails too.
+- Arch: `pacman -S --needed` is tried before `-Sy`, so a normal install is not turned
+  into a partial upgrade. `-Sy` remains only as the fallback for an unknown package.
+- `tests/test_install.py` pins all of the above, plus `bash -n` and flag coverage.
+
+## [0.17.0]
+
+### Added
+- `reconx update`: updates the framework (git pull + reinstall) and every installed tool
+  with the command that manager actually needs — `go install @latest`, `pipx upgrade`,
+  `cargo install --force`, `git pull` + build steps, or the AUR helper. Flags: `--tools`,
+  `--attack`, `--tool KEY`, `--check`, `--dry-run`, `--yes`.
+- Distribution-managed tools are skipped on purpose: `pacman`/`apt` own those, and
+  forcing them produces half-upgrades.
+- `./install.sh --update` runs the same update and re-verifies afterwards.
+- INSTALL.md: upgrade section with the per-manager table; README points at `reconx update`.
+
+## [0.16.0]
+
+### Added
+- `install.sh` now covers apt, dnf, pacman, zypper, apk (Alpine), xbps (Void), emerge
+  (Gentoo) and eopkg (Solus), with per-family package names and optional build headers
+  (`libssl-dev`, `openssl-devel`, `pkgconf`) so cargo-built tools compile.
+- `./install.sh --tools | --attack | --all`, plus `--user`, `--no-deps`, `--dry-run`
+  and `--check` (prints the resolved path of every core binary).
+- `reconx install --attack`: installs the attack-tool catalogue through the same verified
+  registry recipes, and names any tool it cannot install rather than guessing a command.
+- README: distribution table, an install-level table with time/space estimates, and a
+  script-free install path.
+
+### Changed
+- Relicensed from MIT to **Apache License 2.0**, with a `NOTICE` covering the third-party
+  tools the catalogue describes (none are redistributed) and wordlist provenance.
+- `requires-python` raised to `>=3.11` to match what CI and the docs already assumed.
+- README rewritten for a public launch: badges, an authorized-use warning, working anchor
+  links, a `Design constraints` section and a `License` section.
+
+### Added
+- Launch scaffolding: `.gitignore` (secrets and scan data), `SECURITY.md` with a
+  scope-escape/credential/governor threat model, `CONTRIBUTING.md`, `CHANGELOG.md`,
+  GitHub Actions CI (tests on 3.11–3.13, extension syntax and manifest checks, a
+  credential grep), and issue templates that route vulnerabilities to private advisories.
+
+## [0.15.9]
+
+### Changed
+
+### Changed
+- The browser extension ships with **no default server**. A bundled default meant anyone
+  installing the build would post captured browsing to whatever host the build named; the
+  field is now empty and the popup says `no server set — open Options` until it is filled.
+- README and test fixtures use neutral examples (`example.com`, `alice`,
+  `203.0.113.10`) instead of real hosts and usernames.
+- `reconx/wordlists.py` resolves the resolvers file from `$HOME` instead of a fixed path.
+
+### Removed
+- A stray `katana/` directory of generated template configs from the source tree and the
+  release tarball.
+
+## [0.15.8]
+
+### Added
+- Detection of `proxy.settings.levelOfControl === "controlled_by_other_extensions"`: when
+  FoxyProxy or SwitchyOmega owns the proxy, Firefox ignores `proxy.onRequest`, so the
+  extension now reports that instead of silently failing.
+
+## [0.15.7]
+
+### Added
+- The Test button reports the browser's actual proxy (`[browser proxy: manual host:port]`)
+  and whether the reconx bypass registered.
+
+## [0.15.6]
+
+### Fixed
+- Cross-origin requests from extension origins were preflighted into a `501`: `OPTIONS`
+  is now answered with CORS headers scoped to `moz-extension://`, `chrome-extension://`
+  and `safari-web-extension://` origins only.
+- Unauthenticated `GET /api/ping` so the extension can prove the server URL is reachable
+  before blaming the API key.
+
+### Added
+- Start capture / Stop capture control in the extension header.
+- Test button that distinguishes server, key and proxy failures.
+
+## [0.15.5]
+
+### Added
+- `proxy.onRequest` bypass scoped to the reconx origin, so Caido/Burp no longer answers
+  for reconx uploads while every other request keeps the proxy.
+
+## [0.15.4]
+
+### Fixed
+- API keys containing non-ASCII characters (bullets from a masked display) crashed `fetch`
+  with a WebIDL `ByteString` error; keys are now sanitised before use and stored cleaned.
+- The dashboard token box warns to use the Copy button rather than selecting masked text.
+
+## [0.15.3]
+
+### Fixed
+- `OPTIONS` preflight handling and CORS responses for extension origins.
+- A send that was interrupted left `sending: true` behind and deadlocked every later
+  flush; the flag is now stale after 45s and always released.
+- Transient `429/5xx` responses are retried with backoff inside a single flush, batches
+  are capped at 300 items.
+- `tabs.query({currentWindow: true})` returned the extension's own popup, so "this tab"
+  showed a UUID and "Capture this tab" captured nothing.
+
+## [0.15.0]
+
+### Added
+- **Capture** tab in the dashboard: per-host volumes, method mix, recent captures,
+  last-received age, backed by `GET /api/capture`.
+- `auto-send` toggle and alarm-driven sending (a Manifest V3 worker dies after ~30s, so
+  the old `setInterval` never fired — the queue simply grew).
+- Threshold flush (15 items), flush on worker start, flush when the popup opens.
+
+## [0.14.1]
+
+### Added
+- Extension popup shows the current target: host with an in/out-of-scope badge, engagement
+  and scope count, server-side URL/param/host totals, last capture age, recent captures.
+
+## [0.14.0]
+
+### Added
+- Single-tool runs: `POST /api/tool/run` with `kind: "recon" | "attack"`, a Run button on
+  every workflow card, and a live "which tool is running" indicator.
+- `reconx/toollib.py`: 31 per-tool recipes reusing the exact phase commands, merged
+  additively into phase artifacts.
+
+## [0.13.x]
+
+### Added
+- Browser extension (Manifest V3) with least-privilege capture: method, URL, status and
+  resource type only, scope re-checked server-side.
+- `/api/ingest` with additive, idempotent batches; `browser_urls.txt`,
+  `browser_params.txt`, `browser_hosts.txt`, `browser_requests.jsonl`.
+- Attack-tool catalogue with per-tool recipes verified against real `--help` output.
+
+## [0.12.0]
+
+### Added
+- Workflow view: rounds, decision points and per-class attack cards in the dashboard.
+
+## [0.11.0]
+
+### Added
+- Phase 14: per-class attack-tool sweep over the endpoint set.
+
+## [0.10.0]
+
+### Added
+- Wayback harvest that unions results and archives the raw response, so a re-run can never
+  shrink a corpus.
+
+## [0.9.0]
+
+### Added
+- Skill export from a live engagement, and self-hosted release tarballs.
+
+## [0.1.0]
+
+### Added
+- Initial release: scope-guarded phases, governor with per-tool RSS caps, dashboard with
+  accounts, projects and per-account API keys.

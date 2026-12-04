@@ -1,0 +1,204 @@
+"""The dashboard's inline JavaScript must parse.
+
+Why this exists
+---------------
+The whole UI — every tab handler, the run buttons, Settings/API-keys, the Workflow
+view — ships as one inline <script> in :data:`reconx.dashboard.PAGE`. A single bad
+character anywhere in that block is a *parse* error, so the browser throws away the
+entire script: the page still renders its static markup, but nothing responds and no
+error is visible to the user. That is exactly how "the Create key button does
+nothing" happened — a redacted literal (`opts.credentials=***`) was written into the
+source and shipped.
+
+A Python import cannot catch this: the string is data as far as Python is concerned.
+So this test shells out to Node's parser (skipping when Node is not installed) and
+also guards the specific patterns that were redacted, so the failure names itself
+instead of appearing as a dead UI.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from reconx import dashboard
+
+
+def spa_script(page: str) -> str:
+    """The SPA <script> block: the one that starts with the `$` helper."""
+    start = page.index("<script>\nconst $=s=>document.querySelector")
+    end = page.index("</script>", start)
+    return page[start + len("<script>"):end]
+
+
+class TestDashboardJavaScript(unittest.TestCase):
+    def setUp(self):
+        self.js = spa_script(dashboard.PAGE)
+
+    def test_no_redacted_literals_in_the_ui(self):
+        """A redaction mask in the source is a syntax error in the browser."""
+        hits = [line.strip() for line in self.js.splitlines() if "***" in line]
+        self.assertEqual(hits, [], f"redacted literal(s) in the dashboard JS: {hits}")
+
+    def test_expected_handlers_are_present(self):
+        for needle in ("function showView(", "async function api(",
+                       "function renderWorkflow(", "async function loadKeys(",
+                       "on('#newKeyBtn'"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.js)
+
+    def test_node_parses_the_script(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            path = tmp / "spa.js"
+            path.write_text(self.js, encoding="utf-8")
+            proc = subprocess.run([node, "--check", str(path)],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0,
+                             f"node --check failed:\n{proc.stderr[:800]}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_api_helper_refreshes_csrf_before_giving_up(self):
+        """A stale CSRF token in a long-lived tab must self-heal, not 403 forever."""
+        api_body = self.js[self.js.index("async function api("):]
+        api_body = api_body[:api_body.index("\nfunction toast(")]
+        self.assertIn("403", api_body)
+        self.assertIn("/api/me", api_body)
+        self.assertIn("state.csrf=d.csrf", api_body)
+
+    def test_html_is_not_cacheable(self):
+        """A cached page means a tab runs an older UI than the server it talks to."""
+        self.assertIn("no-store", Path(dashboard.__file__).read_text())
+
+
+
+class TestServeUX(unittest.TestCase):
+    """Starting the dashboard must explain itself when a browser tab does not appear."""
+
+    def test_busy_port_is_reported_not_raised(self):
+        import socket
+        from http.server import ThreadingHTTPServer
+
+        from reconx import dashboard
+
+        blocker = socket.socket()
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+        try:
+            import io
+            from contextlib import redirect_stdout
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = dashboard.serve(host="127.0.0.1", port=port)
+            self.assertEqual(code, 2)
+            self.assertIn("already in use", buf.getvalue())
+            self.assertIn("--port", buf.getvalue())
+        finally:
+            blocker.close()
+
+    def test_open_falls_back_to_a_launcher(self):
+        from unittest import mock
+
+        from reconx import dashboard
+
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv[0])
+            return mock.Mock(returncode=0)
+
+        with mock.patch("webbrowser.open", return_value=False), \
+             mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/xdg-open" if name == "xdg-open" else None), \
+             mock.patch("subprocess.run", side_effect=fake_run):
+            dashboard._open_dashboard("http://127.0.0.1:8787/")
+        self.assertEqual(calls, ["xdg-open"])
+
+    def test_open_says_so_when_no_launcher_exists(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        from reconx import dashboard
+
+        buf = io.StringIO()
+        with mock.patch("webbrowser.open", return_value=False), \
+             mock.patch("shutil.which", return_value=None), \
+             redirect_stdout(buf):
+            dashboard._open_dashboard("http://127.0.0.1:8787/")
+        self.assertIn("open this URL yourself", buf.getvalue())
+        self.assertIn("http://127.0.0.1:8787/", buf.getvalue())
+
+
+
+class TestServeLifecycle(unittest.TestCase):
+    """Detached starts, the port probe and the pid file have to agree with reality."""
+
+    def test_port_probe_sees_closed_then_open(self):
+        import socket
+
+        from reconx import cli
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        self.assertFalse(cli._port_accepting("127.0.0.1", port, timeout=0.6))
+
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", port))
+        server.listen(1)
+        try:
+            self.assertTrue(cli._port_accepting("127.0.0.1", port, timeout=3.0))
+        finally:
+            server.close()
+
+    def test_pid_and_log_live_under_reconx_home(self):
+        import os
+        import tempfile
+
+        from reconx import cli
+
+        home = tempfile.mkdtemp()
+        previous = os.environ.get("RECONX_HOME")
+        os.environ["RECONX_HOME"] = home
+        try:
+            self.assertEqual(cli._serve_pidfile("x").parent, Path(home))
+            self.assertEqual(cli._serve_logfile("x").parent, Path(home))
+        finally:
+            if previous is None:
+                os.environ.pop("RECONX_HOME", None)
+            else:
+                os.environ["RECONX_HOME"] = previous
+
+    def test_stop_without_a_pid_file_is_not_an_error(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        home = tempfile.mkdtemp()
+        proc = subprocess.run(
+            [sys.executable, "-m", "reconx.cli", "serve", "--port", "8793", "--stop"],
+            capture_output=True, text=True, env={**os.environ, "RECONX_HOME": home}, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+        self.assertIn("nothing to stop", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

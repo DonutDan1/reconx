@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reconx"
+version = "0.19.0"
+description = "Scope-guarded, resource-governed web recon framework (14 phases) with a local dashboard"
+requires-python = ">=3.11"
+dependencies = []
+license = { text = "Apache-2.0" }
+authors = [{ name = "donuthana" }]
+keywords = ["recon", "bug-bounty", "security", "osint", "subdomain-enumeration"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Environment :: Console",
+  "Intended Audience :: Information Technology",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+]
+
+[project.scripts]
+reconx = "reconx.cli:main"
+
+[tool.setuptools]
+packages = ["reconx"]
+
+[tool.setuptools.package-data]
+reconx = ["assets/**/*"]

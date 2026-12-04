@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install package
+        run: python -m pip install --upgrade pip && python -m pip install -e .
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: CLI smoke test
+        run: |
+          reconx --version
+          reconx doctor || true
+
+  extension:
+    name: extension lint + JS syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Syntax check
+        run: |
+          for f in extension/*.js; do node --check "$f"; done
+      - name: Manifest sanity
+        run: |
+          node -e '
+            const m = require("./extension/manifest.json");
+            if (m.manifest_version !== 3) throw new Error("must be MV3");
+            if (!m.permissions.includes("storage")) throw new Error("missing storage");
+            if (JSON.stringify(m).includes("168.")) throw new Error("hardcoded address in manifest");
+            console.log("manifest ok", m.version);
+          '
+      - name: Firefox lint (non-blocking)
+        continue-on-error: true
+        run: npx --yes web-ext@latest lint --source-dir extension --self-hosted
+
+  secrets:
+    name: no credentials committed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Grep for live-looking keys and private hosts
+        run: |
+          set -eu
+          if grep -rnE "(sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|rx_[A-Za-z0-9_-]{20,})" \
+               --include="*.py" --include="*.js" --include="*.md" --include="*.yml" .; then
+            echo "::error::possible live credential committed"
+            exit 1
+          fi
+          if grep -rn "settings.json" --include="*.py" . | grep -q "open("; then
+            echo "note: settings.json is referenced (expected) — ensure it stays gitignored"
+          fi
+          echo "no live credentials found"

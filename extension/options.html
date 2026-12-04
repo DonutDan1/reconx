@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>reconx capture · options</title>
+<style>
+body{margin:0;background:#0b0e13;color:#e6edf6;font:14px/1.6 -apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:680px;margin:40px auto;padding:0 20px}
+h1{font-size:20px;margin:0 0 4px} h1 em{font-style:normal;color:#34d399}
+p.lead{color:#8b9bb0;margin:0 0 22px}
+label{display:block;margin:16px 0 6px;color:#8b9bb0;font-size:12.5px}
+input{width:100%;background:#151c27;border:1px solid #1e2733;border-radius:8px;padding:10px 12px;
+color:#e6edf6;font:13px ui-monospace,Menlo,Consolas,monospace}
+button{font:500 13px inherit;background:#11161f;color:#e6edf6;border:1px solid #27333f;
+border-radius:8px;padding:9px 14px;cursor:pointer;margin-top:18px}
+button.primary{background:#0f2b22;border-color:#1c4a3a;color:#34d399}
+.out{margin-top:14px;font:12.5px ui-monospace,Menlo,monospace;color:#8b9bb0;white-space:pre-wrap}
+.out.ok{color:#34d399} .out.bad{color:#f87171}
+ol{color:#8b9bb0;font-size:13px;padding-left:20px} code{color:#e6edf6}
+</style></head>
+<body><div class="wrap">
+<h1>re<em>con</em>x capture</h1>
+<p class="lead">Sends the pages and XHR endpoints you browse to your reconx server.
+No cookies, headers, bodies or form data leave this machine — only method, URL, status and type.</p>
+
+<label for="base">reconx base URL</label>
+<input id="base" placeholder="http://your-server:8787/reconx">
+<label for="key">API key (reconx → Settings → API keys)</label>
+<input id="key" type="password" placeholder="paste the key once">
+<label for="eng">Engagement slug (blank = newest project on your account)</label>
+<input id="eng" placeholder="acme">
+
+<button id="save" class="primary">Save</button>
+<button id="test">Test connection</button>
+<div class="out" id="out"></div>
+
+<ol>
+  <li>In reconx open <b>Settings → API keys</b>, create a key, copy it once.</li>
+  <li>Paste the key above, set the engagement slug you want the data to land in.</li>
+  <li>Browse the target normally; queue fills, batches send every 15 s.</li>
+  <li>On the server the data appears as <code>browser_urls.txt</code>,
+      <code>browser_params.txt</code> and <code>browser_requests.jsonl</code>.</li>
+</ol>
+</div>
+<script src="options.js"></script></body></html>

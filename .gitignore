@@ -1,0 +1,42 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Local runtime state — never commit scan data or credentials
+reconx-home/
+*.reconx/
+artifacts/
+reports/
+logs/
+*.log
+
+# Secrets: settings store, env files, key material, tokens
+settings.json
+*.env
+.env
+*.pem
+*.key
+*.p12
+*.kdbx
+pat.txt
+cookies*.txt
+
+# Local tooling checkouts
+/katana/
+/opt/tools/
+tools/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

@@ -1,0 +1,3368 @@
+"""Local dashboard — stdlib only (http.server + vanilla JS), no CDN, no build.
+
+Serves one page with: engagement picker, phase grid with live status, artifact
+browser with previews, and a streaming run log. Binds 127.0.0.1 by default; the
+run API is POST-only and one run at a time so a stray click cannot stack tools.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+import webbrowser
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+from pathlib import Path
+from urllib.parse import parse_qs, unquote_plus, urlparse
+
+from . import __version__, engine, phases as phases_mod, report as report_mod, registry
+from . import explain as explain_mod
+from . import workflow as workflow_mod
+from . import ingest as ingest_mod
+from . import extension as extension_mod
+from . import attacktools as attacktools_mod
+from . import toollib as toollib_mod
+from . import tips as tips_mod
+from . import settings as settings_mod
+from .auth import Auth, AuthError, parse_cookie
+from .scope import normalise
+from .governor import Governor, current_load
+from .runner import Runner, count_lines
+from .state import Engagement
+
+MAX_PREVIEW = 400_000
+
+
+class RunManager:
+    """Exactly one run at a time, with a bounded event ring for the UI."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.events: deque[dict] = deque(maxlen=3000)
+        self.current: dict | None = None
+        self.last: dict | None = None
+        self._seq = 0
+        self.cancel = threading.Event()
+
+    # ------------------------------------------------------------------ events
+    def emit(self, event: dict) -> None:
+        self._seq += 1
+        event = {**event, "seq": self._seq, "ts": time.time()}
+        self.events.append(event)
+        if event.get("kind") in ("phase_done", "phase_cancelled") and self.current is not None:
+            # "phases" holds the requested phase numbers (a list) — keep run
+            # results under their own key or the lookup raises TypeError.
+            self.current.setdefault("phase_events", {})[str(event["phase"])] = event
+
+    # ------------------------------------------------------------------- state
+    def start_install(self, entries: list[dict], label: str, username: str | None = None) -> tuple[bool, str]:
+        """Install tools one after another in the background.
+
+        Installing is long (clones, compiles) and lives outside the recon governor on
+        purpose: it talks to package managers, not to a target.
+        """
+        with self._lock:
+            if self.busy():
+                return False, "a run is already in progress"
+            self.cancel.clear()
+            self.current = {"kind": "install", "label": label, "started": time.time(),
+                            "total": len(entries), "done": 0, "user": username, "name": ""}
+            self._thread = threading.Thread(target=self._install_worker, args=(entries,), daemon=True)
+            self._thread.start()
+        return True, "started"
+
+    def _install_worker(self, entries: list[dict]) -> None:
+        failed: list[str] = []
+        sudo = [] if os.geteuid() == 0 else (["sudo"] if shutil.which("sudo") else [])
+        try:
+            for index, entry in enumerate(entries, 1):
+                if self.cancel.is_set():
+                    self.emit({"kind": "install_cancelled", "message": "stopped by operator"})
+                    break
+                argv = list(entry["argv"])
+                if entry.get("manager") in ("debian", "arch", "fedora", "suse", "alpine", "void", "gentoo", "solus"):
+                    argv = sudo + argv
+                if self.current is not None:
+                    self.current["name"] = entry["tool"]
+                    self.current["n"] = index
+                self.emit({"kind": "install_start", "tool": entry["tool"],
+                           "argv": " ".join(argv), "n": index,
+                           "total": self.current["total"] if self.current else len(entries)})
+                try:
+                    proc = subprocess.run(argv, timeout=1800, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True)
+                    output = (proc.stdout or "").strip().splitlines()[-3:]
+                    if proc.returncode != 0:
+                        failed.append(entry["tool"])
+                        self.emit({"kind": "install_failed", "tool": entry["tool"],
+                                   "rc": proc.returncode, "tail": " · ".join(output)[:300]})
+                        continue
+                    for step in entry.get("steps") or []:
+                        step_argv = sudo + step if step and step[0] == "install" else step
+                        sub = subprocess.run(step_argv, timeout=1800, cwd=entry.get("cwd") or None)
+                        if sub.returncode != 0:
+                            failed.append(entry["tool"])
+                            self.emit({"kind": "install_failed", "tool": entry["tool"],
+                                       "rc": sub.returncode, "tail": "build step failed"})
+                            break
+                except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+                    failed.append(entry["tool"])
+                    self.emit({"kind": "install_failed", "tool": entry["tool"], "rc": -1,
+                               "tail": str(exc)[:200]})
+                    continue
+                if self.current is not None:
+                    self.current["done"] = index
+                self.emit({"kind": "install_done", "tool": entry["tool"]})
+        finally:
+            self.last = {"kind": "install", "at": time.time(),
+                         "installed": [e["tool"] for e in entries if e["tool"] not in failed],
+                         "failed": failed}
+            self.current = None
+            self.emit({"kind": "install_finished", "failed": failed,
+                       "installed": len(entries) - len(failed)})
+
+    def busy(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def stopping(self) -> bool:
+        return self.busy() and self.cancel.is_set()
+
+    def stop(self) -> tuple[bool, str]:
+        """Ask the running phase to unwind: kill the child, stop the run."""
+        if not self.busy():
+            return False, "nothing is running"
+        if self.cancel.is_set():
+            return False, "already stopping"
+        self.cancel.set()
+        if self.current is not None:
+            self.current["stopping"] = True
+        self.emit({"kind": "stop_requested", "message": "stop requested by operator"})
+        return True, "stopping"
+
+    def snapshot(self, since: int = 0) -> dict:
+        return {
+            "busy": self.busy(),
+            "stopping": self.stopping(),
+            "current": self.current,
+            "last": self.last,
+            "events": [e for e in self.events if e.get("seq", 0) > since][-400:],
+            "seq": self._seq,
+        }
+
+    # --------------------------------------------------------------------- run
+    def start(self, eng: Engagement, numbers: list[int], *, profile: str,
+              jobs: int | None, deep: bool, active: bool, inject: bool,
+              username: str | None = None) -> tuple[bool, str]:
+        if self.busy():
+            return False, "a run is already in progress"
+        self.cancel.clear()
+        cfg = settings_mod.load()
+        if profile in (None, "", "auto"):
+            profile = cfg.preferred_profile()
+        if jobs is None:
+            jobs = cfg.preferred_jobs()
+        gov = Governor.auto(profile, jobs, overrides=cfg.governor_overrides())
+        self.current = {
+            "eng": eng.name, "domain": eng.domain, "phases": numbers,
+            "owner": eng.owner,
+            "profile": gov.profile.name, "started": time.time(),
+            "jobs": gov.jobs, "active": active, "deep": deep,
+        }
+
+        def _target() -> None:
+            try:
+                report = engine.run(
+                    eng, numbers, profile=profile, jobs=jobs, deep=deep,
+                    active=active, inject=inject, on_event=self.emit,
+                    cancel=self.cancel, username=username,
+                )
+                self.last = report.as_dict()
+                try:
+                    report_mod.write(eng)
+                except Exception:
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                self.emit({"kind": "error", "message": f"{type(exc).__name__}: {exc}"})
+            finally:
+                self.events.append({"kind": "idle", "seq": self._seq + 1, "ts": time.time()})
+                self.current = None
+                self.cancel.clear()
+
+        self._thread = threading.Thread(target=_target, name="reconx-run", daemon=True)
+        self._thread.start()
+        return True, "started"
+
+    # ------------------------------------------------------------ single tool run
+    def start_attack(self, eng: Engagement, tool_key: str, target: str | None = None,
+                     username: str | None = None) -> tuple[bool, str]:
+        """Run ONE attack tool on its own, under the same governor as a phase run.
+
+        Every attack tool is independent: no shared queue, no ordering, its own
+        artifact. This is the path the per-tool Run buttons take, and it deliberately
+        reuses ``phases.run_attack_tool`` so a single-tool run and a phase-14 sweep
+        cannot behave differently.
+        """
+        if self.busy():
+            return False, "a run is already in progress"
+        tool = attacktools_mod.TOOLS.get(tool_key)
+        if tool is None:
+            return False, f"unknown attack tool {tool_key!r}"
+        if not tool.runnable:
+            return False, f"{tool.name} has no verified invocation yet — run it by hand"
+        binary = tool.bins[0] if tool.bins else ""
+        if not binary or not registry.available(binary):
+            return False, f"{tool.name} is not installed ({binary or 'no binary'})"
+
+        self.cancel.clear()
+        cfg = settings_mod.load()
+        profile = cfg.preferred_profile()
+        jobs = cfg.preferred_jobs()
+        gov = Governor.auto(profile, jobs, overrides=cfg.governor_overrides())
+        self.current = {
+            "kind": "attack", "eng": eng.name, "domain": eng.domain, "tool": tool_key,
+            "name": tool.name, "target": target or "", "owner": eng.owner,
+            "profile": gov.profile.name, "started": time.time(), "jobs": gov.jobs,
+        }
+        user_env = settings_mod.store_for(username).env() if username else {}
+
+        def _target() -> None:
+            try:
+                self.emit({"kind": "attack_start", "tool": tool_key, "name": tool.name,
+                           "eng": eng.name, "target": target or ""})
+                runner = Runner(gov, eng.logs, eng.artifacts, on_event=self.emit,
+                                extra_env=user_env, cancel=self.cancel)
+                ctx = phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=False,
+                                     active=True, inject=False, opts={})
+                result = phases_mod.run_attack_tool(ctx, tool_key, target)
+                self.last = {"kind": "attack", "tool": tool_key, "name": tool.name, **result}
+                self.emit({"kind": "attack_done", "tool": tool_key, "name": tool.name,
+                           "count": result.get("count", 0),
+                           "artifacts": result.get("artifacts", []),
+                           "notes": result.get("notes", [])})
+                try:
+                    report_mod.write(eng)
+                except Exception:
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                self.emit({"kind": "error", "message": f"{type(exc).__name__}: {exc}"})
+            finally:
+                self.events.append({"kind": "idle", "seq": self._seq + 1, "ts": time.time()})
+                self.current = None
+                self.cancel.clear()
+
+        self._thread = threading.Thread(target=_target, name="reconx-attack", daemon=True)
+        self._thread.start()
+        return True, "started"
+
+    # ------------------------------------------------------- any single tool (both kinds)
+    def start_tool(self, eng: Engagement, kind: str, key: str,
+                   target: str | None = None,
+                   username: str | None = None) -> tuple[bool, str]:
+        """Run one recon tool or one attack tool, on its own.
+
+        ``kind`` selects the runner (``recon`` -> toollib, ``attack`` -> phases), but
+        everything else — governor, cancel token, event stream, "one job at a time" —
+        is identical, so the UI can treat both kinds the same way.
+        """
+        if self.busy():
+            return False, "a run is already in progress"
+        if kind == "recon":
+            tool = toollib_mod.TOOLS.get(key)
+            if tool is None:
+                return False, f"unknown recon tool {key!r}"
+            if not tool.installed:
+                return False, f"{key} is not installed"
+            name = key
+        elif kind == "attack":
+            tool = attacktools_mod.TOOLS.get(key)
+            if tool is None:
+                return False, f"unknown attack tool {key!r}"
+            if not tool.runnable:
+                return False, f"{tool.name} has no verified invocation yet — run it by hand"
+            binary = tool.bins[0] if tool.bins else ""
+            if not binary or not registry.available(binary):
+                return False, f"{tool.name} is not installed ({binary or 'no binary'})"
+            name = tool.name
+        else:
+            return False, f"unknown tool kind {kind!r}"
+
+        self.cancel.clear()
+        cfg = settings_mod.load()
+        profile = cfg.preferred_profile()
+        jobs = cfg.preferred_jobs()
+        gov = Governor.auto(profile, jobs, overrides=cfg.governor_overrides())
+        self.current = {
+            "kind": kind, "eng": eng.name, "domain": eng.domain, "tool": key,
+            "name": name, "target": target or "", "owner": eng.owner,
+            "profile": gov.profile.name, "started": time.time(), "jobs": gov.jobs,
+        }
+        user_env = settings_mod.store_for(username).env() if username else {}
+
+        def _target() -> None:
+            try:
+                self.emit({"kind": "tool_start", "tool": key, "name": name,
+                           "tool_kind": kind, "eng": eng.name, "target": target or ""})
+                runner = Runner(gov, eng.logs, eng.artifacts, on_event=self.emit,
+                                extra_env=user_env, cancel=self.cancel)
+                ctx = phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=False,
+                                     active=True, inject=False, opts={})
+                if kind == "recon":
+                    result = toollib_mod.run(ctx, key, target)
+                else:
+                    result = phases_mod.run_attack_tool(ctx, key, target)
+                self.last = {"kind": kind, "tool": key, "name": name, **result}
+                self.emit({"kind": "tool_done", "tool": key, "name": name,
+                           "tool_kind": kind, "count": result.get("count", 0),
+                           "artifacts": result.get("artifacts", []),
+                           "notes": result.get("notes", [])})
+                try:
+                    report_mod.write(eng)
+                except Exception:
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                self.emit({"kind": "error", "message": f"{type(exc).__name__}: {exc}"})
+            finally:
+                self.events.append({"kind": "idle", "seq": self._seq + 1, "ts": time.time()})
+                self.current = None
+                self.cancel.clear()
+
+        self._thread = threading.Thread(target=_target, name=f"reconx-{kind}", daemon=True)
+        self._thread.start()
+        return True, "started"
+
+
+MANAGER = RunManager()
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>reconx</title>
+<style>
+:root{
+  --bg:#0b0e13; --surface:#11161f; --surface2:#151c27; --surface3:#1a2331;
+  --line:#1e2733; --line2:#27333f;
+  --text:#e6edf6; --muted:#8b9bb0; --faint:#63748a;
+  --accent:#34d399; --accent-dim:#0f2b22;
+  --blue:#60a5fa; --blue-dim:#132133;
+  --warn:#fbbf24; --warn-dim:#2e2410;
+  --danger:#f87171; --danger-dim:#2e1414;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --r:10px;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 var(--sans);
+  -webkit-font-smoothing:antialiased}
+a{color:var(--blue);text-decoration:none}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#243040;border-radius:8px}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- header ---------- */
+header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:18px;
+  padding:0 20px;height:60px;background:rgba(11,14,19,.92);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:baseline;gap:2px;font:600 17px/1 var(--sans);letter-spacing:-.2px}
+.brand em{font-style:normal;color:var(--accent)}
+.brand small{font:500 10px/1 var(--mono);color:var(--faint);margin-left:8px;letter-spacing:.8px}
+.tabs{display:flex;gap:2px;margin-left:6px;background:var(--surface);padding:3px;border-radius:9px;
+  border:1px solid var(--line)}
+.tabs button{background:none;border:0;color:var(--muted);font:500 13px var(--sans);
+  padding:7px 14px;border-radius:7px;cursor:pointer;transition:.12s}
+.tabs button:hover{color:var(--text)}
+.tabs button.on{background:var(--surface3);color:var(--text);box-shadow:0 1px 0 #2c3846 inset}
+.spacer{margin-left:auto}
+.actions{display:flex;gap:8px;align-items:center}
+button{font:500 13px var(--sans);background:var(--surface);color:var(--text);border:1px solid var(--line2);
+  border-radius:8px;padding:8px 13px;cursor:pointer;transition:.12s;white-space:nowrap}
+button:hover{background:var(--surface3);border-color:#33414f}
+button:active{transform:translateY(1px)}
+button.primary{background:var(--accent-dim);border-color:#1c5a44;color:#a7f3d0}
+button.primary:hover{background:#143a2c}
+button.warn{background:var(--warn-dim);border-color:#6b521a;color:#fde68a}
+button.warn:hover{background:#3a2d12}
+button.danger{background:#3a1618;border-color:#7f2a30;color:#fca5a5}
+button.danger:hover{background:#4a1a1d}
+button.danger:disabled{opacity:.55;cursor:not-allowed}
+button.ghost{background:transparent}
+button:disabled{opacity:.45;cursor:not-allowed;transform:none}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:99px;white-space:nowrap;
+  border:1px solid var(--line2);background:var(--surface);font:500 11.5px var(--mono);color:var(--muted)}
+.pill b{color:var(--text);font-weight:500}
+
+/* ---------- layout ---------- */
+main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
+.view{display:none}
+.view.on{display:block}
+
+/* ---------- stats ---------- */
+.stats{display:grid;grid-template-columns:repeat(7,1fr);gap:12px;margin-bottom:22px}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px;
+  position:relative;overflow:hidden}
+.stat .n{font:600 26px/1.1 var(--mono);letter-spacing:-.5px}
+.stat .l{font:500 11px/1.3 var(--sans);text-transform:uppercase;letter-spacing:.7px;
+  color:var(--muted);margin-top:7px}
+.stat.hot .n{color:var(--accent)}
+.stat.warn .n{color:var(--warn)}
+.stat.zero .n{color:var(--faint)}
+
+/* ---------- panels ---------- */
+.split{display:grid;grid-template-columns:1fr 400px;gap:18px;align-items:start}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.panel > h2{margin:0;padding:14px 16px;font:600 13px var(--sans);letter-spacing:.2px;
+  border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;color:var(--text)}
+.panel > h2 .sub{margin-left:auto;font:400 11.5px var(--sans);color:var(--faint)}
+.panel .body{padding:14px 16px}
+
+/* ---------- phases ---------- */
+.phases{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.phase{background:var(--surface2);border:1px solid var(--line);border-radius:var(--r);
+  padding:12px 13px;display:flex;flex-direction:column;gap:6px;transition:.14s}
+.phase:hover{border-color:var(--line2);background:var(--surface3)}
+.phase .top{display:flex;align-items:center;gap:8px}
+.phase .num{font:600 11px var(--mono);color:var(--faint);background:#0d1218;border:1px solid var(--line);
+  border-radius:5px;padding:2px 6px;min-width:24px;text-align:center}
+.phase .name{font:600 13.5px var(--sans);flex:1;line-height:1.3}
+.phase .desc{font:400 12.5px/1.5 var(--sans);color:var(--muted);min-height:36px}
+.phase .foot{display:flex;align-items:center;gap:8px;margin-top:2px}
+.phase .foot button{padding:5px 10px;font-size:12px}
+.phase .meta{margin-left:auto;font:500 11px var(--mono);color:var(--faint);display:flex;
+  align-items:center;gap:6px}
+.status{display:inline-flex;align-items:center;gap:6px;font:600 10.5px var(--mono);
+  letter-spacing:.6px;text-transform:uppercase}
+.dot{width:7px;height:7px;border-radius:50%;background:#3a4756;flex:none}
+.status.done{color:var(--accent)} .status.done .dot{background:var(--accent)}
+.status.running{color:var(--blue)} .status.running .dot{background:var(--blue);animation:pulse 1.1s infinite}
+.status.failed{color:var(--danger)} .status.failed .dot{background:var(--danger)}
+.status.skipped{color:var(--warn)} .status.skipped .dot{background:var(--warn)}
+@keyframes pulse{50%{opacity:.3}}
+.phase.gated{border-style:dashed}
+
+/* ---------- log ---------- */
+#log{height:min(66vh,620px);overflow:auto;padding:10px 12px;background:#090c11;
+  border-radius:0 0 12px 12px;font:12px/1.65 var(--mono)}
+#log .ln{white-space:pre-wrap;word-break:break-word;padding:1px 0;color:#9fb0c4}
+#log .ln b{color:var(--faint);font-weight:400}
+#log .ln.start{color:var(--blue)}
+#log .ln.done{color:var(--accent)}
+#log .ln.note{color:var(--muted)}
+#log .ln.warn{color:var(--warn)}
+#log .ln.err{color:var(--danger)}
+#log .ln.ok{color:#8ee7b8}
+#log .ln.run{color:var(--blue)}
+#log .ln.stop{color:var(--warn)}
+#log .ln .tag{font:10px var(--mono);letter-spacing:.5px;text-transform:uppercase;
+  padding:0 5px;border-radius:4px;margin-right:6px}
+#log .ln.ok .tag{background:var(--accent-dim);color:#8ee7b8}
+#log .ln.err .tag{background:#3a1618;color:#fca5a5}
+#log .ln.run .tag{background:#12212e;color:#7dd3fc}
+#log .ln.stop .tag{background:#3a2d12;color:#fde68a}
+#log .ln.phase_start{color:#cfe0f5;font-weight:600;margin-top:6px}
+#log .empty{color:var(--faint);font-family:var(--sans);text-align:center;padding:30px 0}
+
+/* ---------- artifacts ---------- */
+.files{max-height:calc(100vh - 240px);overflow:auto}
+.file{display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:9px 14px;
+  border-bottom:1px solid #161e28;cursor:pointer;font:400 13px var(--mono);color:#c8d6e6;text-align:left}
+.file:hover{background:var(--surface2)}
+.file.sel{background:var(--surface3);box-shadow:inset 2px 0 0 var(--accent)}
+.file .nm{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file .cnt{font:500 11px var(--mono);color:var(--faint);background:#0d1218;border:1px solid var(--line);
+  border-radius:5px;padding:1px 7px}
+.preview-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.preview-head .t{font:500 13px var(--mono);color:var(--text)}
+.preview-head .s{font:400 11.5px var(--sans);color:var(--faint)}
+pre.preview{margin:0;padding:16px;overflow:auto;max-height:calc(100vh - 300px);
+  font:12.5px/1.7 var(--mono);color:#c3d1e2;white-space:pre-wrap;word-break:break-word;background:#090c11}
+.empty-state{padding:48px 20px;text-align:center;color:var(--faint);font-size:13.5px}
+
+/* ---------- tips ---------- */
+.tips-head{display:flex;align-items:flex-end;gap:16px;margin-bottom:18px}
+.tips-head h1{margin:0;font:600 20px var(--sans);letter-spacing:-.2px}
+.tips-head p{margin:6px 0 0;color:var(--muted);font-size:13px;max-width:70ch}
+.tips-head input{margin-left:auto;width:320px}
+input[type=text],input[type=search],input[type=number],input[type=password],textarea,select{
+  background:#0d1218;color:var(--text);border:1px solid var(--line2);border-radius:8px;
+  padding:9px 11px;font:13px var(--sans);outline:none}
+input[type=number]{-moz-appearance:textfield}
+input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-spin-button{
+  -webkit-appearance:none;margin:0}
+input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
+.tips{display:block}
+.tip-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(430px,1fr));gap:14px}
+.group{display:flex;align-items:center;gap:10px;margin:22px 0 10px;font:600 11px var(--mono);
+  text-transform:uppercase;letter-spacing:1.2px;color:var(--faint)}
+.group:first-child{margin-top:0}
+.group::after{content:"";flex:1;height:1px;background:var(--line)}
+.group .n{color:var(--deeper,#4a5a6d)}
+.tip{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.tip:hover{border-color:var(--line2)}
+.tip .kicker{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.chip{font:600 10px var(--mono);text-transform:uppercase;letter-spacing:.8px;padding:3px 7px;
+  border-radius:5px;background:var(--surface3);color:var(--muted);border:1px solid var(--line2)}
+.chip.wstg{background:var(--blue-dim);color:#93c5fd;border-color:#1e3a5f}
+.tip h3{margin:0 0 3px;font:600 15px var(--sans);letter-spacing:-.1px}
+.tip .seen{font:400 11.5px var(--mono);color:var(--faint);margin-bottom:12px}
+.tip dl{margin:0;display:grid;grid-template-columns:88px 1fr;gap:9px 12px;font-size:13px}
+.tip dt{font:600 10.5px var(--mono);text-transform:uppercase;letter-spacing:.7px;color:var(--faint);padding-top:2px}
+.tip dd{margin:0;color:#cbd8e8;line-height:1.55}
+.tip dd.mono{font-family:var(--mono);font-size:12px;color:#a9bacd}
+
+/* ---------- explain ---------- */
+.wrap{max-width:980px}
+.wrap h1{font:600 20px var(--sans);margin:0 0 6px}
+.wrap .lede{color:#9db0c6;font-size:14px;line-height:1.65;margin:0 0 20px;max-width:80ch}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+#exOut{margin-top:16px;background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  padding:22px 26px;font-size:14px;line-height:1.72;color:#d3dfee}
+#exOut h2{font:600 12px var(--sans);text-transform:uppercase;letter-spacing:1.1px;color:var(--accent);
+  margin:22px 0 8px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+#exOut h2:first-child{margin-top:0}
+#exOut code{background:#0d1218;border:1px solid var(--line);border-radius:5px;padding:1px 5px;
+  font:12.5px var(--mono);color:#9fd9c4}
+#exOut strong{color:#fff}
+#exOut h3{font:600 13px var(--sans);color:#e7eef7;margin:18px 0 6px}
+#exOut h4{font:600 12.5px var(--sans);color:#c3d1e2;margin:14px 0 4px}
+#exOut p{margin:0 0 12px}
+#exOut ul,#exOut ol{margin:0 0 12px;padding-left:22px}
+#exOut li{margin:3px 0}
+#exOut li::marker{color:var(--accent)}
+#exOut a{color:#7dd3fc;text-decoration:none;border-bottom:1px solid #1f4f63}
+#exOut a:hover{color:#bae6fd}
+#exOut pre{margin:0 0 14px;padding:12px 14px;background:#0a0f14;border:1px solid var(--line);
+  border-radius:9px;overflow-x:auto}
+#exOut pre code{background:none;border:0;padding:0;color:#a7e8cf;font:12.5px var(--mono);line-height:1.6}
+#exOut blockquote{margin:0 0 14px;padding:8px 14px;border-left:3px solid #1c5a44;
+  background:var(--accent-dim);color:#b9d8cc;border-radius:0 8px 8px 0}
+#exOut hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+#exOut .mdtable{overflow-x:auto;margin:0 0 14px}
+#exOut table{border-collapse:collapse;font-size:13px;min-width:60%}
+#exOut th,#exOut td{border:1px solid var(--line2);padding:6px 10px;text-align:left}
+#exOut th{background:var(--surface2);color:#dbe6f2;font-weight:600}
+#exOut em{color:#b9c9dc}
+.ask-thread{display:flex;flex-direction:column;gap:12px;max-height:60vh;overflow-y:auto;
+  padding-right:4px}
+.ask-thread .msg{padding:12px 15px;border-radius:11px;font-size:13.5px;line-height:1.7}
+.ask-thread .msg.user{background:var(--surface2);border:1px solid var(--line2);
+  align-self:flex-end;max-width:78%;color:#dbe6f2;white-space:pre-wrap}
+.ask-thread .msg.ai{background:var(--surface);border:1px solid var(--line);max-width:100%}
+.ask-thread .msg.ai.refused{border-color:#7f2a30;background:#1d1113}
+.ask-thread .msg .who{font:600 10px var(--mono);letter-spacing:.9px;text-transform:uppercase;
+  color:var(--faint);margin-bottom:7px}
+.ask-thread .msg.ai .md h3{font:600 12px var(--sans);text-transform:uppercase;letter-spacing:1px;
+  color:var(--accent);margin:14px 0 6px}
+.ask-thread .msg.ai .md h3:first-child{margin-top:0}
+.ask-thread .msg.ai .md p{margin:0 0 10px}
+.ask-thread .msg.ai .md ul,.ask-thread .msg.ai .md ol{margin:0 0 10px;padding-left:20px}
+.ask-thread .msg.ai .md code{background:#0d1218;border:1px solid var(--line);border-radius:5px;
+  padding:1px 5px;font:12px var(--mono);color:#9fd9c4}
+.ask-thread .msg.ai .md pre{background:#0a0f14;border:1px solid var(--line);border-radius:8px;
+  padding:10px 12px;overflow-x:auto;margin:0 0 10px}
+.ask-thread .msg.ai .md pre code{background:none;border:0;padding:0}
+.ask-thread .msg.ai .md table{border-collapse:collapse;font-size:12.5px;margin:0 0 10px}
+.ask-thread .msg.ai .md th,.ask-thread .msg.ai .md td{border:1px solid var(--line2);padding:5px 9px}
+.ask-thread .msg.ai .md blockquote{margin:0 0 10px;padding:6px 12px;border-left:3px solid #1c5a44;
+  background:var(--accent-dim);border-radius:0 8px 8px 0}
+.ask-thread .msg.ai .md a{color:#7dd3fc}
+.ask-thread .msg .meta{font:11px var(--mono);color:var(--faint);margin-top:8px}
+.chips{display:flex;flex-wrap:wrap;gap:7px}
+.chips button{font-size:11.5px;padding:5px 10px;border-radius:999px;background:var(--surface2);
+  border:1px solid var(--line2);color:#9fb0c4}
+.chips button:hover{border-color:#31404f;color:#dbe6f2}
+.projects{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
+.proj{position:relative;background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  padding:16px 16px 13px;display:flex;flex-direction:column;gap:10px;transition:border-color .12s,transform .12s}
+.proj:hover{border-color:#31404f;transform:translateY(-1px)}
+.proj.on{border-color:#2f6f57;box-shadow:0 0 0 1px #1c5a44 inset}
+.proj .dom{font:600 15.5px var(--mono);color:#e7eef7;word-break:break-all;letter-spacing:-.2px}
+.proj .sub{font-size:11.5px;color:var(--faint);display:flex;gap:8px;align-items:center}
+.proj .chips{display:flex;flex-wrap:wrap;gap:6px}
+.proj .chip{font:11px var(--mono);padding:2px 7px;border-radius:6px;background:var(--surface2);
+  color:#9fb0c4;border:1px solid var(--line2)}
+.proj .chip.hot{color:#8ee7b8;border-color:#1c5a44;background:var(--accent-dim)}
+.proj .acts{display:flex;gap:7px;margin-top:auto;padding-top:6px}
+.proj .acts button{font-size:12px;padding:7px 11px}
+.proj .badge{position:absolute;top:12px;right:12px;font:10px var(--mono);letter-spacing:.6px;
+  text-transform:uppercase;color:#8ee7b8}
+.grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px 14px}
+.field label{display:block;font:600 10.5px var(--mono);text-transform:uppercase;letter-spacing:.8px;
+  color:var(--faint);margin-bottom:5px}
+.field input,.field select{width:100%}
+.field .hintline{font-size:11px;color:var(--faint);margin-top:4px}
+.keyrow{display:grid;grid-template-columns:190px 1fr auto auto;gap:8px;align-items:center;
+  padding:9px 0;border-bottom:1px solid #161e28}
+.keyrow .nm{font:500 12px var(--mono);color:#c3d1e2}
+.keyrow .state{font:11px var(--mono);color:var(--faint);justify-self:start}
+.keyrow input{min-width:0}
+.good{color:var(--accent)}
+.tokenbox{margin-top:12px;padding:12px 14px;border-radius:9px;background:var(--accent-dim);
+  border:1px solid #1c5a44;font:12.5px var(--mono);color:#a7f3d0;word-break:break-all;display:none}
+.hint{margin-top:14px;padding:14px 16px;border-radius:10px;background:var(--warn-dim);
+  border:1px solid #5c4718;color:#fde68a;font:12.5px/1.6 var(--mono);white-space:pre-wrap}
+
+/* ---------- workflow: rounds, decision points, attack tools ---------- */
+.wf{display:flex;flex-direction:column;gap:16px}
+.wf-target{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface);
+  border:1px solid var(--line2);border-radius:var(--r);padding:16px 18px}
+.wf-target .lbl{font:500 10.5px/1 var(--mono);letter-spacing:1.2px;text-transform:uppercase;color:var(--faint)}
+.wf-target .dn{font:600 19px/1.25 var(--sans);color:var(--text)}
+.wf-target .badge{font:500 10.5px/1 var(--mono);color:var(--accent);background:var(--accent-dim);
+  border:1px solid #1c4a3a;border-radius:6px;padding:5px 8px;letter-spacing:.4px}
+.wf-round{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px 16px}
+.wf-round > .hd{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.wf-round h3{margin:0;font:600 15px/1.3 var(--sans);color:var(--text)}
+.wf-round h3 .rno{font:500 10.5px/1 var(--mono);color:var(--accent);background:var(--accent-dim);
+  border-radius:5px;padding:4px 6px;margin-right:8px;vertical-align:2px}
+.wf-round .blurb{font:12px/1.5 var(--sans);color:var(--faint);margin:6px 0 0}
+.wf-help{margin-left:auto;font:11.5px/1 var(--mono);color:var(--muted);cursor:pointer;
+  border:1px solid var(--line2);border-radius:7px;padding:6px 9px;background:var(--surface2)}
+.wf-help:hover{color:var(--text);border-color:#33414f}
+.wf-why{display:none;margin:10px 0 0;font:12.5px/1.65 var(--sans);color:var(--muted);
+  border-left:2px solid var(--accent);padding:2px 0 2px 12px}
+.wf-why.on{display:block}
+.wf-tools{display:grid;grid-template-columns:repeat(auto-fill,minmax(228px,1fr));gap:10px;margin-top:12px}
+.wf-tool{border:1px solid var(--line);background:var(--surface2);border-radius:9px;padding:11px 13px;
+  display:flex;flex-direction:column;gap:6px;min-height:96px}
+.wf-tool.miss{opacity:.5}
+.wf-tool .nm{font:600 13.5px/1.3 var(--sans);color:var(--text)}
+.wf-tool .ds{font:11.5px/1.5 var(--sans);color:var(--faint);flex:1}
+.wf-tool .ft{display:flex;align-items:center;gap:7px;font:10.5px/1 var(--mono);color:var(--faint)}
+.wf-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:0 0 auto}
+.wf-dot.off{background:var(--faint)}
+.wf-tool.live{border-color:#1c4a3a;box-shadow:0 0 0 1px #1c4a3a inset}
+.wf-tool.flat{min-height:0;gap:4px}
+.wf-live{font:500 10.5px/1 var(--mono);color:var(--accent);letter-spacing:.4px}
+.wf-tool .go{align-self:flex-start;font:500 11.5px var(--sans);padding:5px 9px;border-radius:6px}
+.wf-count{display:flex;align-items:baseline;gap:22px;flex-wrap:wrap;margin-top:14px;
+  padding-top:12px;border-top:1px solid var(--line)}
+.wf-count .cell{display:flex;flex-direction:column;gap:3px}
+.wf-count .cell b{font:600 21px/1 var(--sans);color:var(--text)}
+.wf-count .cell span{font:10px/1 var(--mono);letter-spacing:.8px;text-transform:uppercase;color:var(--faint)}
+.wf-btns{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+.wf-btns button{font:500 12px var(--sans);padding:7px 12px}
+.wf-btns button.primary{background:var(--accent-dim);border-color:#1c4a3a;color:var(--accent)}
+.wf-round button.install,.wf-btns button.install{font:500 11.5px var(--sans);padding:6px 10px;
+  background:#151c27;border-color:#2a3947;color:var(--muted);border-radius:7px;cursor:pointer}
+.wf-round button.install:hover,.wf-btns button.install:hover{color:var(--text);border-color:#3a4c5e}
+.wf-decision{border:1px solid var(--line2);border-radius:var(--r);padding:16px 18px;text-align:center;
+  background:linear-gradient(180deg,var(--surface2),var(--surface))}
+.wf-decision h4{margin:0 0 8px;font:600 15px/1.3 var(--sans);color:var(--warn)}
+.wf-decision p{margin:0 auto;max-width:760px;font:12.5px/1.65 var(--sans);color:var(--muted)}
+.wf-decision .kpi{display:flex;justify-content:center;gap:22px;margin-top:12px}
+.wf-sec{margin-top:6px;padding:10px 2px 0;border-top:1px solid var(--line);
+  font:600 11px/1 var(--mono);letter-spacing:1.4px;text-transform:uppercase;color:var(--faint)}
+@media(max-width:760px){.wf-tools{grid-template-columns:1fr}.wf-btns{width:100%;margin-left:0}}
+
+/* ---------- misc ---------- */
+.toast{position:fixed;right:20px;bottom:20px;background:var(--surface3);border:1px solid var(--line2);
+  border-radius:10px;padding:12px 16px;font-size:13px;box-shadow:0 12px 32px rgba(0,0,0,.45);
+  opacity:0;transform:translateY(8px);transition:.18s;pointer-events:none;z-index:50}
+.toast.on{opacity:1;transform:none}
+.small{font-size:12px;color:var(--faint)}
+@media(max-width:1250px){
+  .stats{grid-template-columns:repeat(4,1fr)}
+  .split{grid-template-columns:1fr}
+  .phases{grid-template-columns:1fr}
+}
+@media(max-width:1080px){
+  header{height:auto;flex-wrap:wrap;padding:10px 16px;gap:12px}
+  .tabs{order:3;width:100%;margin-left:0;overflow:auto}
+  .actions{margin-left:auto}
+  .brand small{display:none}
+}
+@media(max-width:760px){
+  .stats{grid-template-columns:repeat(2,1fr)}
+  #govPill{display:none}
+  main{padding:16px 14px 32px}
+  .phase .foot{flex-wrap:wrap}
+}
+</style></head><body>
+<header>
+  <div class="brand">re<em>con</em>x<small id="ver"></small></div>
+  <div class="tabs">
+    <button id="tab-workflow" data-view="workflow">Workflow</button>
+    <button id="tab-capture" data-view="capture">Capture</button>
+    <button id="tab-projects" data-view="projects">Projects</button>
+    <button id="tab-home" data-view="home">Overview</button>
+    <button id="tab-artifacts" data-view="artifacts">Artifacts</button>
+    <button id="tab-tips" data-view="tips">Tips</button>
+    <button id="tab-explain" data-view="explain">Explain</button>
+    <button id="tab-settings" data-view="settings">Settings</button>
+  </div>
+  <div class="spacer"></div>
+  <div class="actions">
+    <span class="pill" id="engPill">no engagement</span>
+    <span class="pill" id="govPill" title="resource governor">—</span>
+    <select id="profSel" title="governor profile — how hard this host works"
+            style="width:auto;padding:5px 8px;font-size:11.5px">
+      <option value="auto">auto</option>
+      <option value="light">light</option>
+      <option value="normal">normal</option>
+      <option value="aggressive">aggressive</option>
+    </select>
+    <button id="btn-passive">Passive</button>
+    <button id="btn-recon" class="primary">Recon</button>
+    <button id="btn-active" class="warn">Active</button>
+    <button id="btn-all" class="warn" title="every phase, in order">Run all</button>
+    <button id="btn-stop" class="danger" style="display:none" title="cancel the running phase">■ Stop</button>
+    <span class="pill" id="userPill" title="signed in">—</span>
+    <a class="pill" href="logout" id="signout" title="sign out">Sign out</a>
+  </div>
+</header>
+
+<main>
+  <!-- ============ WORKFLOW (rounds) ============ -->
+  <section class="view" id="view-workflow">
+    <div class="wf" id="wfRoot">
+      <div class="empty">Pick or create a project to see the workflow.</div>
+    </div>
+  </section>
+
+  <!-- ============ CAPTURE (browser extension) ============ -->
+  <section class="view" id="view-capture">
+    <div class="wf" id="capRoot">
+      <div class="empty">Pick a project to see what the browser extension captured.</div>
+    </div>
+  </section>
+
+  <!-- ============ OVERVIEW ============ -->
+  <section class="view on" id="view-home">
+    <div class="stats" id="stats"></div>
+
+    <div class="panel" style="margin-bottom:18px">
+      <h2>Scope <span class="sub" id="scopeSub"></span></h2>
+      <div class="body">
+        <div class="row" id="scopeChips"></div>
+        <form class="row" id="scopeForm" style="margin-top:14px">
+          <select id="scopeKind" style="min-width:250px">
+            <option value="wildcard">Wildcard domain — *.example.com</option>
+            <option value="subdomain">Specific subdomain — api.example.com</option>
+            <option value="cidr">IP range — 203.0.113.0/24</option>
+          </select>
+          <input type="text" id="scopeValue" placeholder="example.com" style="flex:1;min-width:220px">
+          <button type="submit" class="primary">Add to scope</button>
+          <button type="button" id="newEngBtn" class="ghost">New engagement…</button>
+        </form>
+        <form class="row" id="engForm" style="display:none;margin-top:10px">
+          <input type="text" id="engDomain" placeholder="newtarget.tld (a wildcard engagement is created)" style="flex:1;min-width:240px">
+          <input type="text" id="engName" placeholder="optional label" style="max-width:200px">
+          <button type="submit" class="primary">Create</button>
+        </form>
+        <div class="small" id="scopeHint" style="margin-top:10px">
+          Scope gates every phase — out-of-scope hosts are dropped before another tool sees them.
+        </div>
+        <label class="small" id="openRegWrap" style="display:none;margin-top:10px;cursor:pointer">
+          <input type="checkbox" id="openReg" style="width:auto;margin-right:6px">
+          Allow anyone to register (admin)
+        </label>
+        <details style="margin-top:12px">
+          <summary class="small" style="cursor:pointer;color:var(--muted)">Change password</summary>
+          <form class="row" id="pwForm" style="margin-top:10px">
+            <input type="password" id="pwCurrent" placeholder="current password" style="min-width:200px" autocomplete="current-password">
+            <input type="password" id="pwNew" placeholder="new password (min 10 chars)" style="min-width:220px" autocomplete="new-password">
+            <button type="submit">Update</button>
+          </form>
+        </details>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="panel">
+        <h2>Phases <span class="sub" id="phaseSummary"></span></h2>
+        <div class="body"><div class="phases" id="phases"></div></div>
+      </div>
+      <div class="panel">
+        <h2>Run log <span class="sub" id="logSub">idle</span></h2>
+        <div id="log"><div class="empty">No run yet. Pick an engagement, then press Recon.</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ ARTIFACTS ============ -->
+  <section class="view" id="view-artifacts">
+    <div class="split" style="grid-template-columns:380px 1fr">
+      <div class="panel">
+        <h2>Artifacts <span class="sub" id="artCount"></span></h2>
+        <div class="files" id="files"></div>
+      </div>
+      <div class="panel">
+        <div class="preview-head">
+          <span class="t" id="prevName">Select an artifact</span>
+          <span class="s" id="prevMeta"></span>
+          <button class="ghost" id="btn-explain-art" style="margin-left:auto;display:none">Explain with AI</button>
+        </div>
+        <pre class="preview" id="preview">Artifacts appear here as each phase finishes. Click a file to read it.</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ TIPS ============ -->
+  <section class="view" id="view-tips">
+    <div class="tips-head">
+      <div>
+        <h1>What each finding means</h1>
+        <p>Every class reconx can surface, with why it matters, how to confirm it safely,
+        what it escalates to, and where triagers push back. No API key needed.</p>
+      </div>
+      <input type="search" id="tipSearch" placeholder="Filter — takeover, idor, secrets…">
+    </div>
+    <div class="tips" id="tipsList"></div>
+  </section>
+
+  <!-- ============ PROJECTS ============ -->
+  <section class="view" id="view-projects">
+    <div class="wrap" style="max-width:1180px">
+      <div class="row" style="align-items:flex-end;margin-bottom:6px">
+        <div>
+          <h1 style="margin:0">Projects</h1>
+          <p class="lede" id="projLede">Your projects — newest at the top. They are private to
+        this account: another account on the same host cannot list, open or run them.</p>
+        </div>
+        <button id="newProjectBtn" class="primary" style="margin-left:auto">+ New project</button>
+      </div>
+
+      <form class="card" id="projForm" style="display:none;margin-bottom:16px">
+        <div class="grid2">
+          <div class="field"><label for="npDomain">Target domain</label>
+            <input id="npDomain" placeholder="example.com" autocomplete="off">
+            <div class="hintline">creates a wildcard project: example.com + *.example.com</div></div>
+          <div class="field"><label for="npName">Label (optional)</label>
+            <input id="npName" placeholder="client-a" autocomplete="off"></div>
+          <div class="field"><label for="npScope">Extra scope (optional)</label>
+            <input id="npScope" placeholder="api.example.com, 203.0.113.0/24" autocomplete="off">
+            <div class="hintline">comma separated — subdomains and CIDR ranges</div></div>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="primary" type="submit">Create project</button>
+          <button type="button" class="ghost" id="npCancel">Cancel</button>
+          <span class="small" id="npHint"></span>
+        </div>
+      </form>
+
+      <div class="projects" id="projectGrid"></div>
+    </div>
+  </section>
+
+  <!-- ============ SETTINGS ============ -->
+  <section class="view" id="view-settings">
+    <div class="wrap" style="max-width:1080px">
+      <h1>Settings</h1>
+      <p class="lede">Rate limits, provider keys and your automation tokens. Zero in a limit field
+      means "use the governor profile default". Only admins can change the global settings.</p>
+
+      <div class="card" style="margin-bottom:16px" id="apiKeysCard">
+        <h2 style="margin:0 0 4px;font:600 14px var(--sans)">API keys for scripts, MCP and the browser extension</h2>
+        <p class="small" style="margin:0 0 4px">A key is your account without a cookie: any request
+        carrying <code>Authorization: Bearer &lt;key&gt;</code> acts as you, on projects you own only.</p>
+        <p class="small" style="margin:0 0 12px;color:var(--faint)">The browser extension asks for
+        <b>exactly this key</b> — name it <code>browser</code>. Shown once, stored hashed.</p>
+        <div class="row">
+          <input id="newKeyName" placeholder="label, e.g. browser" value="browser" style="max-width:280px">
+          <button id="newKeyBtn" class="primary">Create key</button>
+        </div>
+        <div class="tokenbox" id="tokenBox"></div>
+        <div id="keyList" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px" id="extCard">
+        <h2 style="margin:0 0 4px;font:600 14px var(--sans)">Browser extension</h2>
+        <p class="small" style="margin:0 0 4px">Captures the pages and XHR endpoints <b>you</b>
+        browse and posts them into the selected project — the fastest way to feed phase 7 and the
+        attack-tool sweep with what a session sees and a crawler cannot.</p>
+        <p class="small" style="margin:0 0 12px;color:var(--faint)">Chrome, Edge and Brave (Manifest V3).
+        Sends URL, page title and XHR method/status/type — never cookies, headers or bodies.</p>
+        <div class="row">
+          <a class="ghost" id="extDownload" href="#" style="text-decoration:none">Download .zip</a>
+          <button class="ghost" id="extSteps">How to install</button>
+          <span class="small" id="extInfo" style="margin-left:auto"></span>
+        </div>
+        <div id="extHelp" style="display:none;margin-top:12px">
+          <ol class="small" style="margin:0;padding-left:20px;line-height:1.9">
+            <li>Download the zip and unzip it anywhere.</li>
+            <li>Open <code>chrome://extensions</code>, enable <b>Developer mode</b>, press
+                <b>Load unpacked</b> and pick the unzipped folder.</li>
+            <li>Create an API key above (label <code>browser</code>), then paste it into the
+                extension along with this address + <code>/reconx</code> and the project slug.</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="row" style="margin-bottom:14px">
+          <h2 style="margin:0;font:600 14px var(--sans)">Rate limiting &amp; resources <span class="small" style="font-weight:400">(host-wide, admin)</span></h2>
+          <span class="pill" id="govNow" style="margin-left:auto">—</span>
+        </div>
+        <div class="grid2" id="rlFields"></div>
+        <div class="row" style="margin-top:16px">
+          <button id="rlSave" class="primary">Save rate limits</button>
+          <span class="small" id="rlMeta"></span>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <h2 style="margin:0 0 4px;font:600 14px var(--sans)">Provider API keys</h2>
+        <p class="small" style="margin:0 0 4px">Your keys, stored per account (mode 600) and injected
+        only into the runs and questions you start. Another account cannot read them, and its runs never
+        see them. Reads show a mask — the full value is never returned.</p>
+        <p class="small" id="keyScope" style="margin:0 0 12px;color:var(--faint)"></p>
+        <div id="keyRows"></div>
+        <div class="grid2" style="margin-top:16px">
+          <div class="field"><label for="llmProvider">LLM provider</label>
+            <select id="llmProvider">
+              <option value="">(auto-detect)</option>
+              <option value="openai">openai</option><option value="deepseek">deepseek</option>
+              <option value="anthropic">anthropic</option><option value="ollama">ollama</option>
+              <option value="openrouter">openrouter</option>
+            </select></div>
+          <div class="field"><label for="llmModel">LLM model</label>
+            <input id="llmModel" placeholder="e.g. gpt-4o-mini"></div>
+          <div class="field"><label for="llmBase">Base URL</label>
+            <input id="llmBase" placeholder="https://api.openai.com/v1"></div>
+        </div>
+        <div class="row" style="margin-top:12px"><button id="llmSave" class="primary">Save LLM settings</button></div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <h2 style="margin:0 0 4px;font:600 14px var(--sans)">Agent skill</h2>
+        <p class="small" style="margin:0 0 12px">Install reconx as a Hermes skill so an agent
+        reaches for it on its own: when to run phases, which artifacts mean what, what it must
+        never do (out-of-scope hosts, unrequested active scans, claiming findings). Generated from
+        the running version, so it cannot drift from the code.</p>
+        <div class="row">
+          <span class="pill" id="skillState">checking…</span>
+          <button id="skillInstall" class="primary">Install / update</button>
+          <button id="skillView" class="ghost">View markdown</button>
+        </div>
+        <div class="small" id="skillPath" style="margin-top:8px;color:var(--faint)"></div>
+        <pre id="skillPreview" style="display:none;max-height:40vh;overflow:auto;margin-top:12px;
+          background:#0a0f14;border:1px solid var(--line);border-radius:9px;padding:12px 14px;
+          font:11.5px var(--mono);color:#a7e8cf;white-space:pre-wrap"></pre>
+      </div>
+
+          </div>
+  </section>
+
+  <!-- ============ EXPLAIN ============ -->
+  <section class="view" id="view-explain">
+    <div class="wrap">
+      <h1>Explain a finding</h1>
+      <p class="lede">Send one artifact or a pasted finding to your configured model.
+      The answer is grounded in the tip cards and in the exact lines you see here —
+      and cached, so asking again costs nothing.</p>
+      <div class="card">
+        <div class="row" style="margin-bottom:14px">
+          <span class="small" style="letter-spacing:.7px">MODEL</span>
+          <span class="pill" id="llmPill">checking…</span>
+        </div>
+        <label class="small" for="exArtifact">Explain one of this run's artifacts</label>
+        <div class="row" style="margin:6px 0 20px">
+          <select id="exArtifact" style="flex:1;min-width:280px"><option value="">Choose an artifact…</option></select>
+          <button id="exArtifactBtn" class="primary">Explain artifact</button>
+          <button id="exSummaryBtn">Triage whole engagement</button>
+        </div>
+        <label class="small" for="exText">Or paste a single finding</label>
+        <div style="margin-top:6px">
+          <textarea id="exText" rows="2" style="width:100%"
+            placeholder="GET /.git/config returned 200 ref: refs/heads/main"></textarea>
+          <div class="row" style="margin-top:10px">
+            <button id="exTextBtn">Explain this finding</button>
+            <span class="small" id="exMeta"></span>
+          </div>
+        </div>
+      </div>
+      <div class="card" id="askCard" style="margin-top:16px">
+        <div class="row" style="margin-bottom:12px">
+          <h2 style="margin:0;font:600 14px var(--sans)">Ask about this engagement</h2>
+          <span class="pill" id="askScope" style="margin-left:auto">scope: —</span>
+          <button class="ghost" id="askClear" style="font-size:12px">Clear</button>
+        </div>
+        <div class="ask-thread" id="askThread">
+          <div class="small" id="askEmpty">Ask a follow-up: what to test first, how to confirm a
+          candidate, what is missing. Answers are grounded in this engagement's artifacts and
+          restricted to its scope — out-of-scope hosts are refused before any model call.</div>
+        </div>
+        <div class="row" style="margin-top:12px;align-items:flex-end">
+          <textarea id="askInput" rows="2" style="flex:1;min-width:260px"
+            placeholder="e.g. which of these should I test first, and why?  (Enter sends, Shift+Enter = newline)"></textarea>
+          <button id="askSend" class="primary">Ask</button>
+        </div>
+        <div class="chips" id="askChips" style="margin-top:10px"></div>
+      </div>
+
+      <div class="hint" id="exHint" style="display:none"></div>
+      <div id="exOut"><p class="small">Nothing yet — pick an artifact or paste a finding above.
+        Every explanation is cached per engagement and cites the lines it was given.</p></div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s);
+const TOKEN=new URLSearchParams(location.search).get('token')||'';
+/* Works at / and behind a sub-path proxy (/reconx/): every API call is relative. */
+const BASE=(()=>{const p=location.pathname;return p.endsWith('/')?p:p.replace(/[^/]*$/,'')})();
+const SAME_ORIGIN='same-origin';
+const state={eng:null,seq:0,arts:[],statuses:{},counts:{},view:'home',csrf:'',me:null};
+const esc=s=>String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+/* Bind a click handler only if the element exists. A single `$('#x').onclick=…` on a
+   missing element throws at parse time and silently kills every handler defined
+   after it — which is how "Create key" can stop responding with no error at all. */
+const on=(sel,fn)=>{const el=$(sel); if(el) el.onclick=fn;};
+const val=(sel,fallback)=>{const el=$(sel); return el?String(el.value||''):(fallback||'')};
+
+async function api(path,opts){
+  opts=opts||{};
+  opts.headers=Object.assign({'x-reconx-token':TOKEN},opts.headers||{});
+  if(state.csrf) opts.headers['x-reconx-csrf']=state.csrf;
+  opts.credentials=SAME_ORIGIN;
+  if(path.startsWith('/')) path=BASE.replace(/\/$/,'')+path;
+  if(TOKEN) path+=(path.includes('?')?'&':'?')+'token='+encodeURIComponent(TOKEN);
+  let r=await fetch(path,opts);
+  /* A tab left open across a re-login, a second tab, or a service restart holds a
+     stale CSRF token, so every write comes back 403 and the feature looks broken.
+     Re-read the token once and replay the request before surfacing an error. */
+  if(r.status===403 && (opts.method||'GET').toUpperCase()!=='GET'){
+    const detail=await r.clone().text().catch(()=> '');
+    if(/csrf/i.test(detail)){
+      try{
+        const me=await fetch(BASE.replace(/\/$/,'')+'/api/me',{credentials:'same-origin'});
+        if(me.ok){
+          const d=await me.json();
+          state.csrf=d.csrf||''; state.me=d.user||null;
+          opts.headers['x-reconx-csrf']=state.csrf;
+          r=await fetch(path,opts);
+        }
+      }catch(e){}
+    }
+  }
+  if(r.status===401){ location.href='login'; throw new Error('not signed in'); }
+  if(!r.ok){
+    let msg='HTTP '+r.status;
+    try{ const body=await r.clone().json(); msg=body.message||body.error||msg; }
+    catch(e){ try{ msg=(await r.text()).slice(0,200)||msg; }catch(e2){} }
+    throw new Error(msg);
+  }
+  return r.json();
+}
+function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('on');
+  setTimeout(()=>t.classList.remove('on'),2600)}
+
+/* ---------------- view switching ---------------- */
+function showView(v){
+  state.view=v;
+  ['workflow','capture','projects','home','artifacts','tips','explain','settings'].forEach(x=>{
+    $('#view-'+x).classList.toggle('on',x===v);
+    $('#tab-'+x).classList.toggle('on',x===v);
+  });
+  if(v==='workflow') loadWorkflow();
+  if(v==='capture') loadCapture();
+  if(v==='tips'&&!state.tipsLoaded) loadTips();
+  if(v==='explain'){ loadLlmStatus(); loadAskThread(); }
+  if(v==='settings'){ loadSettings(); loadKeys(); loadExtension(); }
+  if(v==='projects') loadProjects();
+  if(v==='artifacts'&&state.eng) loadFiles();
+  history.replaceState(null,'','#'+(v==='home'?'':v));
+}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>showView(b.dataset.view));
+
+/* ---------------- workflow (rounds) ---------------- */
+function wfEsc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function loadWorkflow(){
+  const root=$('#wfRoot');
+  if(!state.eng){
+    root.innerHTML='<div class="empty">Pick or create a project to see the workflow.</div>';
+    return;
+  }
+  try{
+    renderWorkflow(await api('/api/workflow?eng='+encodeURIComponent(state.eng)));
+  }catch(e){
+    root.innerHTML='<div class="empty">'+wfEsc(String(e.message||e))+'</div>';
+  }
+}
+function wfIsRunning(key){
+  const r=state.running||{};
+  if(!r.busy) return false;
+  if(r.key) return r.key===key;
+  return false;
+}
+function wfToolCard(t){
+  const bins=(t.bins||[]).join(' ')||'not installed';
+  const running=wfIsRunning(t.key);
+  return '<div class="wf-tool'+(t.installed?'':' miss')+(running?' live':'')+'">'
+    +'<div class="nm">'+wfEsc(t.key||t.name)+(running?' <span class="wf-live">running…</span>':'')+'</div>'
+    +'<div class="ds">'+wfEsc(t.description||t.purpose||'')+'</div>'
+    +'<div class="ft"><span class="wf-dot'+(t.installed?'':' off')+'"></span>'+wfEsc(bins)+'</div>'
+    +(t.runnable
+        ?'<button class="go" '+(running||(state.running||{}).busy?'disabled':'')
+          +' onclick="runTool(\'recon\',\''+wfEsc(t.key)+'\')">'+(running?'running…':'Run')+'</button>'
+        :(t.installed?'<span class="small" style="color:var(--faint)">via phase '+(t.phase||'')+'</span>':''))
+    +'</div>';
+}
+function wfAttackCard(t){
+  const state_=t.installed?(t.runnable?'can run':'installed, run by hand'):'not installed';
+  const busy = wfIsRunning(t.key);
+  return '<div class="wf-tool'+(t.installed?'':' miss')+'">'
+    +'<div class="nm">'+wfEsc(t.name)+'</div>'
+    +'<div class="ds">'+wfEsc(t.description)+'</div>'
+    +'<div class="ft"><span class="wf-dot'+(t.installed?'':' off')+'"></span>'+wfEsc(state_)+'</div>'
+    +(t.recipe?'<code class="small" style="font-size:10.5px;color:var(--faint)">'+wfEsc(t.recipe)+'</code>':'')
+    +(t.runnable
+        ?'<button class="go" '+(busy||(state.running||{}).busy?'disabled':'')
+          +' onclick="runTool(\'attack\',\''+wfEsc(t.key)+'\')">'
+          +(busy?'running…':'Run')+'</button>'
+        :(t.installed?'<span class="small" style="color:var(--faint)">manual</span>':''))
+    +'</div>';
+}
+async function runTool(kind, key){
+  if(!state.eng){toast('pick a project first'); return;}
+  const what = kind==='recon' ? 'recon tool' : 'attack tool';
+  if(!confirm('Run the '+what+' "'+key+'" now on '+state.eng+'?\n\n'
+    +'Scope is enforced server-side; only one job runs at a time.')) return;
+  try{
+    const d=await api('/api/tool/run',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({eng:state.eng,tool:key,kind:kind})});
+    if(!d.ok){toast(d.message||'refused');return}
+    toast(key+' started — watch it on the card and in the log');
+    setTimeout(loadWorkflow,1200);
+  }catch(e){toast(String(e.message||e))}
+}
+
+async function installMissing(scope, rounds){
+  toast('checking what is missing…');
+  try{
+    const d=await api('/api/install',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({scope:scope,rounds:rounds||[]})});
+    if(d.started){
+      toast('installing '+d.started+' tool(s) — the header shows progress');
+      setTimeout(()=>{ if(state.eng) loadWorkflow(); }, 2000);
+    } else {
+      toast(d.message||'nothing to install');
+    }
+  }catch(e){ toast('install failed: '+(e.message||e)); }
+}
+
+function renderWorkflow(d){
+  const root=$('#wfRoot');
+  const rounds=d.rounds||[], decs=d.decisions||[], attack=d.attack||[];
+  if(!rounds.length){root.innerHTML='<div class="empty">No workflow data yet — create a project first.</div>';return}
+  const decFor={}; decs.forEach(x=>{decFor[x.after_round]=x});
+  let h='<div class="wf-target"><div><div class="lbl">Active scope target</div>'
+    +'<div class="dn">'+wfEsc(d.engagement||'—')+'</div></div>'
+    +'<span class="badge">'+(d.engagement?'scope enforced':'no target')+'</span>'
+    +((state.running||{}).busy
+        ?'<span class="wf-live" style="margin-left:14px">▶ '
+          +wfEsc((state.running.name||state.running.key||'working'))
+          +(state.running.kind?' ('+wfEsc(state.running.kind)+')':'')+'</span>':'')
+    +'<div class="wf-btns">'
+    +'<button class="install" onclick="installMissing(\'all\',[])" title="install every missing recon and attack tool">Install all missing</button>'
+    +'<button class="primary" onclick="runPhase(14)">Run all attack tools</button>'
+    +'<button onclick="showView(\'projects\')">Switch project</button>'
+    +'<button onclick="showView(\'home\')">Overview</button></div></div>';
+
+  rounds.forEach(r=>{
+    const id='why-'+r.key;
+    h+='<div class="wf-round"><div class="hd"><h3><span class="rno">ROUND '+r.round+'</span>'
+      +wfEsc(r.title)+'</h3>'
+      +'<button class="wf-help" onclick="document.getElementById(\''+id+'\').classList.toggle(\'on\')">Help me learn!</button>'
+      +((r.missing||0)>0
+          ?'<button class="install" style="margin-left:auto" title="install the tools this round needs" '
+            +'onclick="installMissing(\'round\',['+r.round+'])">Install missing ('+r.missing+')</button>'
+          :'')
+      +'</div>'
+      +'<div class="wf-why" id="'+id+'">'+wfEsc(r.why)+'</div>'
+      +'<div class="wf-tools">'+r.tools.map(wfToolCard).join('')+'</div>'
+      +'<div class="wf-count"><div class="cell"><b>'+(r.counter.value||0)+'</b><span>'+wfEsc(r.counter.label)+'</span></div>'
+      +'<div class="wf-btns">'
+      +'<button class="primary" onclick="runPhase('+r.phase+')">Scan — phase '+r.phase+'</button>'
+      +'<button onclick="showView(\'artifacts\')">Results</button></div></div></div>';
+
+    const dec=decFor[r.round];
+    if(dec){
+      h+='<div class="wf-decision"><h4>DECISION POINT — '+wfEsc(dec.title)+'</h4>'
+        +'<p>'+wfEsc(dec.body)+'</p>'
+        +'<div class="wf-count" style="border:0;padding:0;justify-content:center">'
+        +'<div class="cell"><b>'+(dec.value||0)+'</b><span>'+wfEsc(dec.label)+'</span></div></div></div>';
+    }
+  });
+
+  attack.forEach(sec=>{
+    const miss=(sec.tools||[]).filter(t=>!t.installed).length;
+    h+='<div class="wf-sec">Attack tools — '+wfEsc(sec.title)
+      +(miss?'<button class="install" style="margin-left:10px" '
+           +'onclick="installMissing(\'attack\',[])">Install missing ('+miss+')</button>':'')
+      +'</div>'
+      +'<div class="wf-round"><div class="wf-tools">'+sec.tools.map(wfAttackCard).join('')+'</div></div>';
+  });
+  root.innerHTML=h;
+}
+
+/* ---------------- stats ---------------- */
+const STAT_DEFS=[
+  ['subs_all.txt','Subdomains',''],
+  ['alive.txt','Live hosts',''],
+  ['urls_all.txt','URLs',''],
+  ['params.txt','Parameters',''],
+  ['secrets.txt','Secrets','warn'],
+  ['takeover_candidates.txt','Takeovers','warn'],
+  ['nuclei.txt','Scanner hits','hot'],
+];
+function renderStats(){
+  const c=state.counts||{};
+  $('#stats').innerHTML=STAT_DEFS.map(([key,label,cls])=>{
+    const n=c[key]||0;
+    return `<div class="stat ${n?cls:'zero'}"><div class="n">${n.toLocaleString()}</div>
+      <div class="l">${label}</div></div>`;
+  }).join('');
+}
+
+/* ---------------- phases ---------------- */
+function renderPhases(phases){
+  $('#phases').innerHTML=phases.map(p=>{
+    const st=state.statuses[String(p.id)]||{};
+    const status=st.status||'pending';
+    const count=(st.counts&&st.counts.count)||0;
+    const gated=p.active;
+    return `<div class="phase ${gated?'gated':''}">
+      <div class="top"><span class="num">${String(p.id).padStart(2,'0')}</span>
+        <span class="name">${esc(p.name)}</span></div>
+      <div class="desc">${esc(p.desc)}</div>
+      <div class="foot">
+        <button data-run="${p.id}" class="${gated?'warn':''}">${status==='done'?'Re-run':'Run'}</button>
+        ${gated?'<span class="small" title="needs Active">target traffic</span>':''}
+        <span class="meta"><span class="status ${status}"><span class="dot"></span>${status}</span>
+        ${count?`<span>${count.toLocaleString()}</span>`:''}
+        ${st.elapsed_s?`<span title="duration">${st.elapsed_s}s</span>`:''}</span>
+      </div></div>`;
+  }).join('');
+  document.querySelectorAll('[data-run]').forEach(b=>b.onclick=()=>runPhase(+b.dataset.run));
+  const done=Object.values(state.statuses).filter(s=>s.status==='done').length;
+  $('#phaseSummary').textContent=`${done} / ${phases.length} complete`;
+}
+
+/* ---------------- run ---------------- */
+async function runPhases(list,allowActive){
+  if(!state.eng){toast('Create an engagement first: reconx init -d example.com');return}
+  try{
+    const d=await api('/api/run',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({eng:state.eng,phases:list,allow_active:!!allowActive,active:!!allowActive,
+        deep:$('#deep')?$('#deep').checked:false})});
+    if(!d.ok) toast(d.message||'run refused'); else toast('Run started');
+  }catch(e){toast(String(e.message||e))}
+}
+function runPhase(n){
+  const gated=[2,6,9,11,12].includes(n);
+  if(gated && !confirm('Phase '+n+' sends bruteforce/scan traffic to the target. Continue?')) return;
+  runPhases([n],gated);
+}
+$('#btn-passive').onclick=()=>runPhases([1,3,4,10],false);
+$('#btn-recon').onclick=()=>runPhases([1,3,4,5,7,8,10,13],false);
+$('#btn-stop').onclick=async()=>{
+  if(!confirm('Stop the running phase? The current tool is terminated and the run ends.')) return;
+  const b=$('#btn-stop'); b.disabled=true; b.textContent='Stopping…';
+  try{
+    const d=await api('/api/stop',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
+    toast(d.ok?(d.message==='stopping'?'Stop requested — killing the current tool':'Nothing is running')
+              :(d.message||'could not stop'));
+  }catch(e){toast(String(e.message||e))}
+};
+$('#btn-active').onclick=()=>{
+  if(confirm('Active phases brute-force and scan the target. Scope is enforced, but only run this where you may test.'))
+    runPhases(phasesCache.filter(p=>p.active).map(p=>p.number),true);
+};
+$('#btn-all').onclick=()=>{
+  if(!confirm('Run every phase (1-'+phasesCache.length+') on this project?\n\n'
+    +'That includes active work: DNS bruteforce, vhost fuzzing, directory fuzzing, '
+    +'port scanning and nuclei templates. Scope is enforced at every step, and this '
+    +'can take a long time on a real target — you can press Stop at any point.')) return;
+  runPhases(phasesCache.map(p=>p.number),true);
+};
+
+/* ---------------- log ---------------- */
+const seenLog=new Set();
+function logKey(e){
+  return [e.seq||0,e.kind||'',e.label||e.phase||'',e.message||'',Math.round(e.ts||0)].join('|');
+}
+function logLine(e){
+  const k=logKey(e);
+  if(seenLog.has(k)) return;
+  seenLog.add(k);
+  _logLine(e);
+}
+const TOOL_STATE={
+  ok:      {icon:'✔', cls:'ok',   word:'done'},
+  empty:   {icon:'·', cls:'note', word:'done, no output'},
+  failed:  {icon:'✖', cls:'err',  word:'failed'},
+  nofetch: {icon:'·', cls:'note', word:'no response'},
+  timeout: {icon:'⏱', cls:'stop', word:'timed out'},
+  stopped: {icon:'■', cls:'stop', word:'stopped'},
+  killed:  {icon:'⚠', cls:'stop', word:'killed (memory cap)'},
+  skipped: {icon:'–', cls:'note', word:'skipped'},
+};
+const liveRows=new Map();       // tool label -> log row while it runs
+function _logLine(e){
+  const kind=e.kind||'ln';
+  if(kind==='plan') return;
+  const d=document.createElement('div');
+  d.className='ln '+(kind==='phase_done'?'done':kind);
+  const when=new Date((e.ts||0)*1000);
+  const ts=[when.getHours(),when.getMinutes(),when.getSeconds()]
+    .map(n=>String(n).padStart(2,'0')).join(':');
+  let t='';
+  switch(kind){
+    case 'start': {
+      const label=e.label||'tool';
+      d.className='ln run';
+      d.innerHTML=`<b>${ts}</b>  <span class="tag">running</span> ${esc(label)} …`;
+      $('#log').appendChild(d);
+      liveRows.set(label,d);
+      return;
+    }
+    case 'done': {
+      const label=e.label||'tool';
+      const meta=TOOL_STATE[e.state|| (e.rc===0?'ok':'failed')]||TOOL_STATE.ok;
+      const bits=[`${e.lines||0} lines`];
+      if(e.seconds) bits.push(`${e.seconds}s`);
+      if(meta.cls==='err') bits.push(`exit ${e.rc}`);
+      const text=`<span class="tag">${meta.word}</span> ${esc(label)} — ${bits.join(' · ')}`;
+      const row=liveRows.get(label);
+      if(row){
+        row.className='ln '+meta.cls;
+        row.innerHTML=`<b>${ts}</b>  ${meta.icon} ${text}`;
+        liveRows.delete(label);
+      }else{
+        d.className='ln '+meta.cls;
+        d.innerHTML=`<b>${ts}</b>  ${meta.icon} ${text}`;
+        $('#log').appendChild(d);
+      }
+      return;
+    }
+    case 'cancel': {
+      const label=e.label||'tool';
+      const row=liveRows.get(label);
+      const html=`<span class="tag">stopped</span> ${esc(label)} — killed by Stop`;
+      if(row){ row.className='ln stop'; row.innerHTML=`<b>${ts}</b>  ■ ${html}`; liveRows.delete(label); }
+      else { d.className='ln stop'; d.innerHTML=`<b>${ts}</b>  ■ ${html}`; $('#log').appendChild(d); }
+      return;
+    }
+    case 'phase_start': t=`Phase ${e.phase} — ${e.name}`; break;
+    case 'phase_done': t=`${e.status==='done'?'✔':e.status==='skipped'?'⤼':'✖'} phase ${e.phase} ${e.status}`
+      +`${e.count!=null?` · ${e.count} results`:''}${e.elapsed_s?` · ${e.elapsed_s}s`:''}`; break;
+    case 'note': t=`· ${e.message}`; break;
+    case 'warn': t=`! ${e.label||''} ${String(e.stderr||e.reason||'').slice(0,220)}`; break;
+    case 'skip': t=`– ${e.label||'tool'} skipped: ${e.reason}`; break;
+    case 'run_start': t=`Run started — ${e.domain} · phases ${e.phases.join(', ')} · ${e.gov.profile}`; break;
+    case 'run_done': {
+      const tools=e.tools||{};
+      const parts=['ok','failed','timeout','stopped','skipped','empty']
+        .filter(k=>tools[k]).map(k=>`${tools[k]} ${k}`);
+      t=`Run finished in ${e.elapsed_s}s`+(parts.length?` — ${parts.join(' · ')}`:'');
+      d.className='ln done';
+      break;
+    }
+    case 'cmd': {
+      // history replay: same vocabulary as a live run
+      // rc -15/-9 without a cancel flag = the process was signalled (Stop, or a
+      // supervisor kill); calling that "failed" made stops look like bugs.
+      const signalled = e.cancelled || e.rc===-15 || e.rc===-9;
+      const state=e.state||(signalled?'stopped':e.timed_out?'timeout':
+        e.rc===0?(e.lines?'ok':'empty'):(e.rc===22||e.rc===63?'nofetch':'failed'));
+      const meta=TOOL_STATE[state]||TOOL_STATE.ok;
+      d.className='ln '+meta.cls;
+      const bits=[`${e.lines||0} lines`];
+      if(e.seconds) bits.push(`${e.seconds}s`);
+      if(meta.cls==='err') bits.push(`exit ${e.rc}`);
+      d.innerHTML=`<b>${ts}</b>  ${meta.icon} <span class="tag">${meta.word}</span> `
+        +`${esc(e.label||'tool')} — ${bits.join(' · ')}`;
+      $('#log').appendChild(d);
+      return;
+    }
+    case 'error': t=`✖ ${e.message}`; break;
+    default: return;
+  }
+  d.innerHTML=`<b>${ts}</b>  ${esc(t)}`;
+  $('#log').appendChild(d);
+  $('#log').scrollTop=$('#log').scrollHeight;
+}
+
+/* ---------------- artifacts ---------------- */
+async function loadFiles(){
+  if(!state.eng) return;
+  const d=await api('/api/artifacts?eng='+encodeURIComponent(state.eng));
+  state.arts=d.files||[];
+  $('#artCount').textContent=`${state.arts.length} files`;
+  $('#files').innerHTML=state.arts.length?state.arts.map(f=>`
+    <div class="file" data-f="${esc(f.name)}">
+      <span class="nm">${esc(f.name)}</span>
+      <span class="cnt">${(f.lines!=null?f.lines.toLocaleString():f.size+' B')}</span>
+    </div>`).join(''):'<div class="empty-state">No artifacts yet — run a phase.</div>';
+  document.querySelectorAll('[data-f]').forEach(el=>el.onclick=()=>preview(el.dataset.f));
+  if(!state.previewed && state.arts.length){
+    const preferred=['alive.txt','subs_all.txt','urls_all.txt','secrets.txt','nuclei.txt'];
+    const pick=preferred.map(n=>state.arts.find(a=>a.name===n)).find(Boolean)||state.arts[0];
+    if(pick && state.view==='artifacts'){ state.previewed=true; preview(pick.name); }
+  }
+  const sel=$('#exArtifact');
+  if(sel) sel.innerHTML='<option value="">Choose an artifact…</option>'+state.arts
+    .filter(f=>/\.(txt|jsonl|json|log)$/.test(f.name))
+    .map(f=>`<option value="${esc(f.name)}">${esc(f.name)} (${f.lines!=null?f.lines:f.size})</option>`).join('');
+}
+async function preview(name){
+  document.querySelectorAll('.file').forEach(f=>f.classList.toggle('sel',f.dataset.f===name));
+  const d=await api(`/api/artifact?eng=${encodeURIComponent(state.eng)}&name=${encodeURIComponent(name)}`);
+  const art=state.arts.find(a=>a.name===name)||{};
+  $('#prevName').textContent=name;
+  $('#prevMeta').textContent=art.lines!=null?`${art.lines.toLocaleString()} lines`:
+    (art.size?`${art.size} bytes`:'');
+  $('#preview').textContent=d.preview||'(empty file)';
+  const btn=$('#btn-explain-art');
+  btn.style.display=name.match(/\.(txt|jsonl|json)$/)?'':'none';
+  btn.onclick=()=>{showView('explain');const s=$('#exArtifact');
+    if(s) s.value=name; explain({artifact:name});};
+}
+
+/* ---------------- tips ---------------- */
+async function loadTips(){
+  const d=await api('/api/tips');
+  state.tips=d.tips||[]; state.tipsLoaded=true; renderTips(state.tips);
+}
+function renderTips(list){
+  if(!list.length){$('#tipsList').innerHTML='<div class="empty-state">No card matched that filter.</div>';return}
+  const groups=new Map();
+  list.forEach(t=>{if(!groups.has(t.category))groups.set(t.category,[]);groups.get(t.category).push(t)});
+  $('#tipsList').innerHTML=[...groups.entries()].map(([cat,cards])=>
+    `<div class="group"><span>${esc(cat)}</span><span class="n">${cards.length}</span></div><div class="tip-grid">`+
+    cards.map(t=>`<div class="tip">
+    <div class="kicker"><span class="chip">${esc(t.category)}</span>
+      ${t.wstg?`<span class="chip wstg">${esc(t.wstg)}</span>`:''}</div>
+    <h3>${esc(t.title)}</h3>
+    <div class="seen">seen in ${esc(t.signal)}</div>
+    <dl>
+      <dt>What</dt><dd>${esc(t.what)}</dd>
+      <dt>Why it matters</dt><dd>${esc(t.why)}</dd>
+      <dt>Verify</dt><dd class="mono">${esc(t.verify)}</dd>
+      <dt>Escalates to</dt><dd>${esc(t.escalate)}</dd>
+      <dt>False positives</dt><dd>${esc(t.fp)}</dd>
+      ${t.bounty?`<dt>Typical bounty</dt><dd>${esc(t.bounty)}</dd>`:''}
+    </dl></div>`).join('')+`</div>`).join('');
+}
+$('#tipSearch').oninput=e=>{
+  const q=e.target.value.toLowerCase().trim();
+  renderTips(q?state.tips.filter(t=>JSON.stringify(t).toLowerCase().includes(q)):state.tips);
+};
+
+/* ---------------- explain ---------------- */
+async function loadLlmStatus(){
+  try{
+    const d=await api('/api/explain/status');
+    const p=$('#llmPill');
+    p.innerHTML=d.ready?`<b>${esc(d.provider)}</b> · ${esc(d.model)}`:'no API key configured';
+    p.style.color=d.ready?'#8b9bb0':'#fbbf24';
+    p.title=d.ready?`key ${d.api_key} from ${d.source}`:`need ${d.key_env||'an API key'} — Settings → Provider API keys`;
+    if(!d.ready){
+      const h=$('#exHint');
+      if(!h.dataset.shown){
+        h.style.display='block'; h.dataset.shown='1';
+        h.textContent='No API key configured yet — the static Tips page works without one.\n'
+          +'Add it here:  Settings → Provider API keys  → paste '+(d.key_env||'OPENAI_API_KEY')
+          +'\nThen come back to this tab; nothing needs restarting.';
+        $('#exOut').style.display='none';
+      }
+    }
+  }catch(e){}
+}
+/* ---------------- ask (scope-aware chat) ---------------- */
+const ASK_SUGGESTIONS=[
+  'What should I test first on this engagement, and why?',
+  'Which candidate here is the cheapest to confirm?',
+  'Explain the takeover candidates and what would make them real',
+  "What is missing from this recon that would unlock the next finding?",
+  'Turn the highest-value finding into a step-by-step verification plan',
+];
+let askThread=[];        // [{role, content, refused?, model?}]
+function askKey(){ return 'reconx.ask.'+(state.eng||'none'); }
+function loadAskThread(){
+  askThread=[];
+  try{ const raw=localStorage.getItem(askKey()); if(raw) askThread=JSON.parse(raw)||[] }catch(e){}
+  renderAskThread();
+}
+function saveAskThread(){
+  try{ localStorage.setItem(askKey(), JSON.stringify(askThread.slice(-20))) }catch(e){}
+}
+function renderAskThread(){
+  const box=$('#askThread');
+  if(!askThread.length){
+    box.innerHTML='<div class="small" id="askEmpty">Ask a follow-up: what to test first, how to '
+      +'confirm a candidate, what is missing. Answers are grounded in this engagement\'s '
+      +'artifacts and restricted to its scope — out-of-scope hosts are refused before any '
+      +'model call.</div>';
+    return;
+  }
+  box.innerHTML=askThread.map(m=>m.role==='user'
+    ? `<div class="msg user"><div class="who">you</div>${esc(m.content)}</div>`
+    : `<div class="msg ai ${m.refused?'refused':''}"><div class="who">${m.refused?'scope guard':'ai'}</div>
+         <div class="md">${mdToHtml(m.content)}</div>
+         ${m.model?`<div class="meta">${esc(m.model)}${m.cached?' · cached':''}</div>`:''}</div>`
+  ).join('');
+  box.scrollTop=box.scrollHeight;
+}
+function renderAskChips(){
+  $('#askChips').innerHTML=ASK_SUGGESTIONS.map(q=>
+    `<button data-ask="${esc(q)}">${esc(q.length>52?q.slice(0,50)+'…':q)}</button>`).join('');
+  document.querySelectorAll('[data-ask]').forEach(b=>b.onclick=()=>{
+    $('#askInput').value=b.dataset.ask; sendAsk();
+  });
+}
+async function sendAsk(){
+  const input=$('#askInput');
+  const question=(input.value||'').trim();
+  if(!question) return;
+  if(!state.eng){toast('Pick a project first');return}
+  askThread.push({role:'user',content:question});
+  input.value='';
+  renderAskThread(); saveAskThread();
+  const box=$('#askThread');
+  const pending=document.createElement('div');
+  pending.className='msg ai'; pending.innerHTML='<div class="who">ai</div><span class="small">Thinking…</span>';
+  box.appendChild(pending); box.scrollTop=box.scrollHeight;
+  $('#askSend').disabled=true;
+  try{
+    const history=askThread.slice(0,-1).slice(-8).map(m=>({role:m.role==='user'?'user':'assistant',
+      content:m.content}));
+    const d=await api('/api/ask',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({eng:state.eng,question,history})});
+    pending.remove();
+    if(!d.ok){askThread.push({role:'assistant',content:'**Request failed.** '+(d.message||''),refused:true})}
+    else if(d.ready===false){
+      askThread.push({role:'assistant',content:'**No model configured.**\n\n'+
+        '```\n'+(d.hint||'add an API key under Settings → Provider API keys')+'\n```',refused:true});
+    }else{
+      askThread.push({role:'assistant',content:d.text,refused:!!d.refused,model:d.model});
+      if(d.scope) $('#askScope').textContent='scope: '+d.scope;
+    }
+  }catch(e){
+    pending.remove();
+    askThread.push({role:'assistant',content:'**Request failed.** '+String(e.message||e),refused:true});
+  }finally{
+    $('#askSend').disabled=false;
+    renderAskThread(); saveAskThread();
+  }
+}
+$('#askSend').onclick=sendAsk;
+$('#askInput').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.shiftKey){ e.preventDefault(); sendAsk(); }
+});
+$('#askClear').onclick=()=>{
+  if(!confirm('Clear this conversation?')) return;
+  askThread=[]; saveAskThread(); renderAskThread();
+};
+renderAskChips();
+
+function mdToHtml(text){
+  /* Small, dependency-free Markdown renderer for the Explain tab.
+     Everything is HTML-escaped first, so a model that emits markup cannot
+     inject any: only the transforms below add tags back. */
+  const safeUrl=u=>/^(https?:\/\/|\/|#)/i.test(u)?u:'#';
+  const inline=s=>esc(s)
+    .replace(/`([^`\n]+)`/g,'<code>$1</code>')
+    .replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>')
+    .replace(/(^|[\s(])\*([^*\n]+)\*/g,'$1<em>$2</em>')
+    .replace(/(^|[\s(])_([^_\n]+)_/g,'$1<em>$2</em>')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,(m,t,u)=>`<a href="${esc(safeUrl(u))}" target="_blank" rel="noopener">${t}</a>`)
+    .replace(/(^|\s)(https?:\/\/[^\s<]+)/g,(m,a,u)=>a+`<a href="${esc(safeUrl(u))}" target="_blank" rel="noopener">${u}</a>`);
+
+  const lines=String(text||'').replace(/\r\n?/g,'\n').split('\n');
+  const out=[];
+  let i=0, para=[], list=null;
+
+  const flushPara=()=>{ if(para.length){out.push('<p>'+inline(para.join(' '))+'</p>');para=[]} };
+  const flushList=()=>{ if(list){out.push(`<${list.tag}>`+list.items.map(x=>'<li>'+inline(x)+'</li>').join('')+`</${list.tag}>`);list=null} };
+  const flushAll=()=>{flushPara();flushList()};
+
+  while(i<lines.length){
+    const line=lines[i];
+
+    // fenced code
+    if(/^\s*```/.test(line)){
+      flushAll();
+      const lang=(line.match(/```\s*([\w+-]+)/)||[])[1]||'';
+      const body=[]; i++;
+      while(i<lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++]);
+      i++;
+      out.push(`<pre${lang?` data-lang="${esc(lang)}"`:''}><code>`+esc(body.join('\n'))+'</code></pre>');
+      continue;
+    }
+    // blank line
+    if(!line.trim()){ flushAll(); i++; continue; }
+    // heading
+    let m=line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if(m){ flushAll(); const lvl=Math.min(m[1].length+1,4);
+      out.push(`<h${lvl}>`+inline(m[2].replace(/\s*#+\s*$/,''))+`</h${lvl}>`); i++; continue; }
+    // hr
+    if(/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)){ flushAll(); out.push('<hr>'); i++; continue; }
+    // table
+    if(/^\s*\|/.test(line) && i+1<lines.length && /^\s*\|?[\s:-]*-[\s|:-]*$/.test(lines[i+1])){
+      flushAll();
+      const cell=r=>r.replace(/^\s*\||\|\s*$/g,'').split('|').map(c=>c.trim());
+      const head=cell(line); i+=2;
+      const rows=[];
+      while(i<lines.length && /^\s*\|/.test(lines[i])) rows.push(cell(lines[i++]));
+      out.push('<div class="mdtable"><table><thead><tr>'+head.map(h=>'<th>'+inline(h)+'</th>').join('')+'</tr></thead><tbody>'
+        +rows.map(r=>'<tr>'+r.map(c=>'<td>'+inline(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');
+      continue;
+    }
+    // blockquote
+    if(/^\s*>\s?/.test(line)){
+      flushAll(); const body=[];
+      while(i<lines.length && /^\s*>\s?/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/,''));
+      out.push('<blockquote>'+inline(body.join(' '))+'</blockquote>'); continue;
+    }
+    // lists
+    m=line.match(/^\s*([-*+])\s+(.*)$/);
+    if(m){ flushPara();
+      if(!list||list.tag!=='ul'){ flushList(); list={tag:'ul',items:[]} }
+      list.items.push(m[2]); i++; continue; }
+    m=line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+    if(m){ flushPara();
+      if(!list||list.tag!=='ol'){ flushList(); list={tag:'ol',items:[]} }
+      list.items.push(m[2]); i++; continue; }
+    // paragraph text
+    flushList(); para.push(line.trim()); i++;
+  }
+  flushAll();
+  return out.join('');
+}
+async function explain(body){
+  const out=$('#exOut'), hint=$('#exHint'), meta=$('#exMeta');
+  out.style.display='block'; out.innerHTML='<p class="small">Thinking…</p>';
+  hint.style.display='none'; meta.textContent='';
+  const t0=Date.now();
+  try{
+    const d=await api('/api/explain',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify(Object.assign({eng:state.eng},body))});
+    if(d.hint){hint.textContent=d.hint;hint.style.display='block';out.style.display='none';return}
+    if(d.error){hint.textContent=d.error;hint.style.display='block';out.style.display='none';return}
+    out.innerHTML=mdToHtml(d.text||'');
+    meta.textContent=[d.model,d.cached?'cached':null,
+      'cards: '+((d.cards||[]).join(', ')||'none'),
+      ((Date.now()-t0)/1000).toFixed(1)+'s'].filter(Boolean).join(' · ');
+  }catch(e){hint.textContent=String(e.message||e);hint.style.display='block';out.style.display='none'}
+}
+$('#exArtifactBtn').onclick=()=>{
+  const n=$('#exArtifact').value;
+  if(!n){toast('Pick an artifact first');return}
+  explain({artifact:n});
+};
+$('#exSummaryBtn').onclick=()=>explain({summary:true});
+$('#exTextBtn').onclick=()=>{
+  const t=$('#exText').value.trim();
+  if(!t){toast('Paste a finding first');return}
+  explain({text:t});
+};
+
+/* ---------------- account ---------------- */
+async function loadMe(){
+  try{
+    const d=await api('/api/me');
+    state.me=d.user; state.csrf=d.csrf||'';
+    $('#userPill').innerHTML=`<b>${esc(d.user.username)}</b>${d.user.role==='admin'?' · admin':''}`;
+    if(d.user.role==='admin'){
+      $('#openRegWrap').style.display='block';
+      $('#openReg').checked=!!d.settings.allow_open_registration;
+    }
+  }catch(e){}
+}
+$('#pwForm').onsubmit=async e=>{
+  e.preventDefault();
+  const current=$('#pwCurrent').value, next=$('#pwNew').value;
+  if(!current||!next){toast('Fill both password fields');return}
+  try{
+    const d=await api('/api/password',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({current,new:next})});
+    if(!d.ok){toast(d.message||'failed');return}
+    $('#pwCurrent').value='';$('#pwNew').value='';
+    toast('Password updated — other sessions were signed out');
+  }catch(ex){toast(String(ex.message||ex))}
+};
+$('#openReg').onchange=async e=>{
+  try{
+    const d=await api('/api/settings',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({allow_open_registration:e.target.checked})});
+    if(!d.ok){toast(d.message||'failed');e.target.checked=!e.target.checked}
+    else toast('Registration '+(e.target.checked?'open':'closed'));
+  }catch(ex){toast(String(ex.message||ex));e.target.checked=!e.target.checked}
+};
+
+/* ---------------- scope ---------------- */
+const KIND_LABEL={wildcard:'wildcard',subdomain:'subdomain',cidr:'ip range'};
+async function loadScope(){
+  if(!state.eng){$('#scopeChips').innerHTML='<span class="small">No engagement yet — create one below.</span>';return}
+  try{
+    const d=await api('/api/scope?eng='+encodeURIComponent(state.eng));
+    const pill=$('#askScope');
+    if(pill) pill.textContent='scope: '+(d.entries.length?d.entries.join(', '):'empty');
+    $('#scopeSub').textContent=d.domain?`for ${d.domain} · ${d.entries.length} entries`:'';
+    $('#scopeChips').innerHTML=d.entries.length?d.entries.map(e=>{
+      const kind=e.includes('/')?'cidr':(e.startsWith('*.')?'wildcard':'host');
+      return `<span class="chip" style="display:inline-flex;align-items:center;gap:6px;padding:5px 8px;font-size:12px;text-transform:none;letter-spacing:0">
+        <span style="font:600 9.5px var(--mono);color:var(--faint);text-transform:uppercase">${kind}</span>
+        <span style="font:500 12.5px var(--mono);color:#c8d6e6">${esc(e)}</span>
+        <button data-del="${esc(e)}" title="remove" style="border:0;background:none;color:var(--faint);padding:0 2px;font-size:14px;line-height:1;cursor:pointer">×</button>
+      </span>`}).join(''):'<span class="small">Scope is empty — add a wildcard or a subdomain.</span>';
+    document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>removeScope(b.dataset.del));
+  }catch(e){}
+}
+async function removeScope(entry){
+  if(!confirm('Remove '+entry+' from scope?')) return;
+  try{
+    const d=await api('/api/scope/remove',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({eng:state.eng,entry})});
+    if(!d.ok){toast(d.message||'failed');return}
+    toast('Removed '+entry); loadScope();
+  }catch(e){toast(String(e.message||e))}
+}
+$('#scopeForm').onsubmit=async e=>{
+  e.preventDefault();
+  if(!state.eng){toast('Create an engagement first');return}
+  const kind=$('#scopeKind').value, value=$('#scopeValue').value.trim();
+  if(!value){toast('Enter a '+KIND_LABEL[kind]);return}
+  try{
+    const d=await api('/api/scope',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({eng:state.eng,value,kind})});
+    if(!d.ok){toast(d.message||'failed');return}
+    $('#scopeValue').value='';
+    toast(d.added.length?'Added '+d.added.join(', ')
+      :('Already covered by '+(d.covered_by||'existing scope')));
+    loadScope(); refresh(false);
+  }catch(ex){toast(String(ex.message||ex))}
+};
+$('#newEngBtn').onclick=()=>{
+  const f=$('#engForm');
+  f.style.display=f.style.display==='none'?'flex':'none';
+  if(f.style.display==='flex') $('#engDomain').focus();
+};
+$('#engForm').onsubmit=async e=>{
+  e.preventDefault();
+  const domain=$('#engDomain').value.trim();
+  if(!domain){toast('Enter a domain');return}
+  try{
+    const d=await api('/api/engagement',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({domain,name:$('#engName').value.trim()})});
+    if(!d.ok){toast(d.message||'failed');return}
+    toast('Engagement '+d.eng+' created ('+d.scope.join(', ')+')');
+    $('#engDomain').value='';$('#engName').value='';$('#engForm').style.display='none';
+    state.eng=d.eng; state.previewed=false; await refresh(true); loadScope();
+  }catch(ex){toast(String(ex.message||ex))}
+};
+
+/* ---------------- governor profile switcher ---------------- */
+async function loadProfileChoice(){
+  try{
+    const d=await api('/api/settings');
+    const sel=$('#profSel');
+    if(!sel) return;
+    sel.value=(d.settings.ratelimit.profile)||'auto';
+    sel.disabled=!d.admin;
+    sel.title=d.admin
+      ? 'governor profile: auto derives from cores/RAM; light, normal and aggressive are fixed budgets'
+      : 'admin sets the host-wide profile';
+  }catch(e){}
+}
+$('#profSel').onchange=async e=>{
+  const value=e.target.value;
+  const prev=e.target.dataset.prev||'auto';
+  e.target.disabled=true;
+  try{
+    const d=await api('/api/settings',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({ratelimit:{profile:value}})});
+    if(!d.ok){ toast(d.message||'could not change profile'); e.target.value=prev; return }
+    e.target.dataset.prev=value;
+    const g=d.governor;
+    toast(g?`Profile ${g.profile} — ${g.jobs} job(s), ${g.knobs.ffuf_threads} ffuf threads, ${g.max_rss_mb} MB per child`:'Profile saved');
+    await refresh(false);
+    if(state.view==='settings') loadSettings();
+  }catch(ex){ toast(String(ex.message||ex)); e.target.value=prev }
+  finally{ e.target.disabled=false }
+};
+
+/* ---------------- projects ---------------- */
+function ago(ts){
+  if(!ts) return 'never';
+  const s=Math.max(0,Math.floor(Date.now()/1000-ts));
+  if(s<90) return 'just now';
+  if(s<5400) return Math.round(s/60)+'m ago';
+  if(s<172800) return Math.round(s/3600)+'h ago';
+  return Math.round(s/86400)+'d ago';
+}
+function renderProjects(rows){
+  if(!rows.length){
+    $('#projectGrid').innerHTML='<div class="card empty" style="grid-column:1/-1">'
+      +'No projects yet. Press <b>+ New project</b> and give it a domain — a wildcard scope is created for you.</div>';
+    return;
+  }
+  $('#projectGrid').innerHTML=rows.map(p=>{
+    const st=p.stats||{}, chips=[];
+    if(st.subdomains) chips.push(`<span class="chip">${st.subdomains} subdomains</span>`);
+    if(st.live) chips.push(`<span class="chip hot">${st.live} live</span>`);
+    if(st.urls) chips.push(`<span class="chip">${st.urls} urls</span>`);
+    if(st.params) chips.push(`<span class="chip">${st.params} params</span>`);
+    if(st.secrets) chips.push(`<span class="chip">${st.secrets} secrets</span>`);
+    if(st.takeovers) chips.push(`<span class="chip">${st.takeovers} takeover</span>`);
+    if(!chips.length) chips.push('<span class="chip">no artifacts yet</span>');
+    if(p.scope.length>1) chips.push(`<span class="chip">${p.scope.length} scope</span>`);
+    const created=p.created?new Date(p.created*1000).toLocaleDateString():'—';
+    return `<div class="proj ${p.selected?'on':''}">
+      ${p.selected?'<span class="badge">open</span>':''}
+      <div class="dom">${esc(p.domain||p.slug)}</div>
+      <div class="sub"><span>${esc(p.name||p.slug)}</span> · <span>created ${created}</span> · <span>${ago(p.last_activity)}</span></div>
+      <div class="chips">${chips.join('')}</div>
+      <div class="acts">
+        <button class="primary" data-open="${esc(p.slug)}">Open</button>
+        <button data-run="${esc(p.slug)}">Recon</button>
+        <button class="ghost" data-archive="${esc(p.slug)}" ${state.me&&state.me.role==='admin'?'':'style="display:none"'}>Archive</button>
+      </div></div>`;
+  }).join('');
+  document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>openProject(b.dataset.open));
+  document.querySelectorAll('[data-run]').forEach(b=>b.onclick=async()=>{
+    await openProject(b.dataset.run,false); runPhases([1,3,4,5,7,8,10,13],false);
+  });
+  document.querySelectorAll('[data-archive]').forEach(b=>b.onclick=()=>archiveProject(b.dataset.archive));
+}
+async function loadProjects(){
+  try{
+    const d=await api('/api/projects'+(state.eng?'?eng='+encodeURIComponent(state.eng):''));
+    renderProjects(d.projects||[]);
+    $('#projLede').textContent=`${d.total} project${d.total===1?'':'s'} on this host — newest at the top.`;
+  }catch(e){toast('could not load projects: '+(e.message||e))}
+}
+async function openProject(slug,go=true){
+  state.eng=slug;
+  try{localStorage.setItem('reconx.eng',slug)}catch(e){}
+  await refresh(true);
+  await loadScope();
+  await loadProjects();
+  if(go){showView('home');toast('Opened '+slug)}
+}
+async function archiveProject(slug){
+  if(!confirm('Archive '+slug+'?\n\nThe project folder is moved to engagements/.trash — recoverable, but it leaves the list and stops being selectable.')) return;
+  try{
+    const d=await api('/api/projects/archive',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({eng:slug})});
+    if(!d.ok){toast(d.message||'could not archive');return}
+    if(state.eng===slug){state.eng=null; try{localStorage.removeItem('reconx.eng')}catch(e){}}
+    toast('Archived '+slug+' → .trash');
+    await refresh(true); loadProjects();
+  }catch(e){toast(String(e.message||e))}
+}
+$('#newProjectBtn').onclick=()=>{
+  const f=$('#projForm');
+  f.style.display=f.style.display==='none'?'':'none';
+  if(f.style.display==='') $('#npDomain').focus();
+};
+$('#npCancel').onclick=()=>{$('#projForm').style.display='none';};
+$('#projForm').onsubmit=async e=>{
+  e.preventDefault();
+  const domain=$('#npDomain').value.trim();
+  if(!domain){toast('Enter a domain');return}
+  const scope=$('#npScope').value.split(',').map(x=>x.trim()).filter(Boolean);
+  $('#npHint').textContent='creating…';
+  try{
+    const d=await api('/api/engagement',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({domain,name:$('#npName').value.trim(),scope})});
+    if(!d.ok){$('#npHint').textContent=d.message||'failed';return}
+    $('#npHint').textContent='';
+    $('#npDomain').value='';$('#npName').value='';$('#npScope').value='';
+    $('#projForm').style.display='none';
+    const rejected=(d.rejected||[]).length?` (ignored: ${d.rejected.join(', ')})`:'';
+    toast('Project '+d.domain+' created'+rejected);
+    state.eng=d.eng;
+    try{localStorage.setItem('reconx.eng',d.eng)}catch(e){}
+    await refresh(true); await loadScope(); await loadProjects();
+  }catch(e){$('#npHint').textContent=String(e.message||e)}
+};
+
+/* ---------------- settings ---------------- */
+const RL_FIELDS=[
+  ['profile','Governor profile','select',['auto','light','normal','aggressive'],'brakes or headroom'],
+  ['jobs','Concurrent tools','int','','0 = profile default'],
+  ['ffuf_threads','ffuf threads','int','','directory/vhost fuzzing'],
+  ['httpx_threads','httpx threads','int','','probing concurrency'],
+  ['naabu_rate','naabu rate (pps)','int','','port scan packets per second'],
+  ['nuclei_rate','nuclei req/s','int','','template scan rate limit'],
+  ['katana_concurrency','katana concurrency','int','','crawler parallelism'],
+  ['katana_depth','katana depth','int','','crawl depth'],
+  ['max_rss_mb','Per-tool RAM cap (MB)','int','','kills a runaway child'],
+  ['tool_timeout_s','Tool timeout (s)','int','','0 = profile default'],
+  ['api_requests_per_min','Dashboard API req/min','int','','per client IP, 0 = unlimited'],
+  ['login_attempts_per_5min','Login attempts / 5 min','int','','brute-force brake'],
+  ['max_concurrent_runs','Concurrent runs','int','','serial by design — one run at a time'],
+];
+let settingsState=null;
+async function loadSettings(){
+  const d=await api('/api/settings');
+  settingsState=d; const rl=d.settings.ratelimit; const admin=d.admin;
+  $('#govNow').textContent=`${d.governor.profile} · ${d.governor.jobs} job(s) · ${d.governor.max_rss_mb} MB`;
+  $('#rlFields').innerHTML=RL_FIELDS.map(([name,label,kind,opts,hint])=>{
+    const val=rl[name];
+    const input = kind==='select'
+      ? `<select id="rl_${name}" ${admin?'':'disabled'}>`+opts.map(o=>`<option ${o===val?'selected':''}>${o}</option>`).join('')+`</select>`
+      : `<input id="rl_${name}" type="number" min="0" value="${val}" ${admin?'':'disabled'}>`;
+    return `<div class="field"><label for="rl_${name}">${label}</label>${input}
+      <div class="hintline">${hint}</div></div>`;
+  }).join('');
+  $('#rlSave').style.display=admin?'':'none';
+  $('#rlMeta').textContent=admin?'':'admin only';
+  $('#keyRows').innerHTML=d.settings.key_names.map(name=>{
+    const k=d.settings.keys[name]||{set:false,masked:''};
+    return `<div class="keyrow">
+      <span class="nm">${name}</span>
+      <input type="password" id="k_${name}" placeholder="${k.set?'stored — paste a new value to replace':'not set'}" ${admin?'':'disabled'}>
+      <span class="state ${k.set?'good':''}">${k.set?('set '+k.masked):'unset'}</span>
+      <span><button data-save="${name}" ${admin?'':'disabled'}>Save</button>
+      <button data-clear="${name}" ${admin&&k.set?'':'disabled'} class="ghost">Clear</button></span>
+    </div>`;
+  }).join('');
+  document.querySelectorAll('[data-save]').forEach(b=>b.onclick=()=>saveKey(b.dataset.save));
+  document.querySelectorAll('[data-clear]').forEach(b=>b.onclick=()=>saveKey(b.dataset.clear,true));
+  const keyScope=$('#keyScope');
+  if(keyScope) keyScope.textContent = (d.scope==='host')
+    ? 'showing host-level keys (used by CLI runs and the API token) — signed-in accounts keep their own set'
+    : 'showing keys for account '+d.account;
+  $('#llmProvider').value=d.settings.llm.provider||'';
+  $('#llmModel').value=d.settings.llm.model||'';
+  $('#llmBase').value=d.settings.llm.base_url||'';
+  document.querySelectorAll('#llmProvider,#llmModel,#llmBase,#llmSave').forEach(el=>el.disabled=!admin);
+  document.querySelector('#skillInstall').style.display=admin?'':'none';
+  loadSkill();
+  loadKeys();
+}
+$('#rlSave').onclick=async()=>{
+  const payload={};
+  RL_FIELDS.forEach(([name])=>{const el=document.getElementById('rl_'+name);
+    payload[name]=el.type==='number'?(+el.value||0):el.value});
+  try{
+    const d=await api('/api/settings',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({ratelimit:payload})});
+    if(!d.ok){toast(d.message||'failed');return}
+    toast('Rate limits saved'); loadSettings();
+  }catch(e){toast(String(e.message||e))}
+};
+$('#llmSave').onclick=async()=>{
+  try{
+    const d=await api('/api/settings',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({llm:{provider:$('#llmProvider').value,model:$('#llmModel').value,
+        base_url:$('#llmBase').value}})});
+    if(!d.ok){toast(d.message||'failed');return}
+    toast('LLM settings saved'); loadLlmStatus();
+  }catch(e){toast(String(e.message||e))}
+};
+async function saveKey(name,clear){
+  const el=document.getElementById('k_'+name);
+  const value=clear?'':(el?el.value.trim():'');
+  if(!clear&&!value){toast('Paste a value first');return}
+  try{
+    const d=await api('/api/settings',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({keys:{[name]:value}})});
+    if(!d.ok){toast(d.message||'failed');return}
+    toast(clear?name+' cleared':name+' saved'); loadSettings();
+  }catch(e){toast(String(e.message||e))}
+}
+async function loadSkill(){
+  try{
+    const d=await api('/api/skill');
+    const st=d.status||{};
+    const pill=$('#skillState');
+    if(!st.installed){ pill.textContent='not installed'; pill.style.color='#fbbf24'; }
+    else if(st.current){ pill.textContent='installed · up to date'; pill.style.color='#8ee7b8'; }
+    else { pill.textContent='installed · outdated'; pill.style.color='#fbbf24'; }
+    $('#skillPath').textContent=st.path?('path: '+st.path+'  ·  reconx v'+(st.version||'?')):'';
+  }catch(e){}
+}
+$('#skillInstall').onclick=async()=>{
+  const b=$('#skillInstall'); b.disabled=true; b.textContent='Installing…';
+  try{
+    const d=await api('/api/skill/install',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({force:true})});
+    if(!d.ok){toast(d.message||'failed');return}
+    toast(d.created?'Skill installed':(d.changed?'Skill updated':'Skill already up to date'));
+    loadSkill();
+  }catch(e){toast(String(e.message||e))}
+  finally{ b.disabled=false; b.textContent='Install / update'; }
+};
+on('#skillView',async()=>{
+  const pre=$('#skillPreview');
+  if(pre.style.display!=='none'){ pre.style.display='none'; return; }
+  try{
+    const d=await api('/api/skill?markdown=1');
+    pre.textContent=d.markdown||'unavailable';
+    pre.style.display='block';
+  }catch(e){toast(String(e.message||e))}
+});
+async function loadKeys(){
+  try{
+    const d=await api('/api/keys');
+    $('#keyList').innerHTML=d.keys.length?d.keys.map(k=>`<div class="keyrow">
+      <span class="nm">${esc(k.name)}</span>
+      <span class="state">${esc(k.prefix)}… · used ${k.last_used?new Date(k.last_used*1000).toLocaleString():'never'}</span>
+      <span></span>
+      <button data-revoke="${k.id}">Revoke</button></div>`).join('')
+      :'<div class="small">No keys yet — name one above and press Create key.</div>';
+    document.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=()=>revokeKey(b.dataset.revoke));
+  }catch(e){
+    $('#keyList').innerHTML='<div class="small" style="color:var(--danger)">could not load keys: '
+      +esc(String(e.message||e))+'</div>';
+  }
+}
+async function revokeKey(id){
+  if(!confirm('Revoke this API key? Scripts using it will stop working.')) return;
+  try{
+    const d=await api('/api/keys/revoke',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({id})});
+    if(!d.ok){toast('not found');return}
+    toast('Key revoked'); loadKeys();
+  }catch(e){toast(String(e.message||e))}
+}
+on('#newKeyBtn',async()=>{
+  try{
+    const d=await api('/api/keys',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({name:$('#newKeyName').value.trim()||'automation'})});
+    if(!d.ok){toast(d.message||'failed');return}
+    const box=$('#tokenBox'); box.style.display='block';
+    box.innerHTML='<b>Shown once — copy it now.</b><br><code id="newToken">'+esc(d.token)+'</code> '
+      +'<button id="copyToken" class="ghost" style="margin-left:8px">Copy</button>'
+      +'<div class="small" style="margin-top:6px;color:var(--faint)">Use the <b>Copy</b> button \u2014 selecting the text by hand copies masked characters the browser refuses to send. Paste into the browser extension '
+      +'(server = this address + /reconx) or use it as <code>curl -H \'Authorization: Bearer …\'</code>.</div>';
+    const copy=$('#copyToken');
+    if(copy) copy.onclick=async()=>{
+      try{ await navigator.clipboard.writeText(d.token); copy.textContent='copied'; }
+      catch(err){ copy.textContent='select + copy'; }
+    };
+    $('#newKeyName').value=''; loadKeys();
+  }catch(e){toast(String(e.message||e))}
+});
+
+/* ---------------- browser extension download ---------------- */
+async function loadExtension(){
+  const info=$('#extInfo'), link=$('#extDownload'), card=$('#extCard');
+  try{
+    const d=await api('/api/extension/info');
+    if(!d.available){
+      if(info) info.textContent=d.reason||'not bundled in this install';
+      if(link){ link.setAttribute('aria-disabled','true'); link.style.opacity='.45'; link.style.pointerEvents='none'; }
+      return;
+    }
+    if(link) link.href=BASE.replace(/\/$/,'')+'/api/extension'+(TOKEN?'?token='+encodeURIComponent(TOKEN):'');
+    if(info) info.textContent=`v${d.version} · ${d.files} files · ${d.filename}`;
+    if(card) card.style.display='';
+  }catch(e){
+    if(info) info.textContent=String(e.message||e);
+  }
+}
+on('#extSteps',()=>{ const h=$('#extHelp'); if(h) h.style.display = h.style.display==='none'?'block':'none'; });
+
+/* ---------------- capture (browser extension) ---------------- */
+function capAgo(ts){
+  if(!ts) return 'never';
+  const s=Math.max(0, Math.round(Date.now()/1000 - ts));
+  if(s<60) return s+'s ago';
+  if(s<3600) return Math.round(s/60)+'m ago';
+  if(s<86400) return Math.round(s/3600)+'h ago';
+  return Math.round(s/86400)+'d ago';
+}
+async function loadCapture(){
+  const root=$('#capRoot');
+  if(!state.eng){root.innerHTML='<div class="empty">Pick a project to see what the browser extension captured.</div>';return}
+  let d;
+  try{ d=await api('/api/capture?eng='+encodeURIComponent(state.eng)); }
+  catch(e){ root.innerHTML='<div class="empty">'+wfEsc(String(e.message||e))+'</div>'; return }
+
+  const empty = !d.urls_total && !d.requests_total;
+  let h='<div class="wf-target"><div><div class="lbl">Browser capture</div>'
+    +'<div class="dn">'+wfEsc(d.engagement||'—')+'</div></div>'
+    +'<span class="badge">'+(empty?'nothing captured yet':'recording')+'</span>'
+    +'<span class="wf-live" style="margin-left:14px">last '+capAgo(d.last_received)+'</span>'
+    +'<div class="wf-btns"><button onclick="showView(\'workflow\')">Workflow</button>'
+    +'<button onclick="showView(\'settings\')">Get the extension</button></div></div>';
+
+  h+='<div class="wf-count" style="border:1px solid var(--line);border-radius:var(--r);'
+    +'padding:14px 16px;background:var(--surface)">'
+    +'<div class="cell"><b>'+(d.urls_total||0)+'</b><span>urls captured</span></div>'
+    +'<div class="cell"><b>'+(d.params_total||0)+'</b><span>with params</span></div>'
+    +'<div class="cell"><b>'+(d.hosts_total||0)+'</b><span>hosts</span></div>'
+    +'<div class="cell"><b>'+(d.requests_total||0)+'</b><span>xhr records</span></div>'
+    +'<div class="cell"><b>'+(d.scope||[]).length+'</b><span>scope entries</span></div></div>';
+
+  if(empty){
+    h+='<div class="wf-round"><div class="hd"><h3>Nothing has arrived yet</h3></div>'
+      +'<div class="wf-why on">Load the extension, paste an API key from '
+      +'<a href="#" onclick="showView(\'settings\');return false">Settings</a>, set the server to '
+      +'<code>'+wfEsc(location.origin+BASE.replace(/\/$/,''))+'</code> and this project\'s slug, then browse the target. '
+      +'Keep <b>auto-send: on</b> in the extension footer — the queue drains on a schedule, '
+      +'when 15 items pile up, and whenever you open the extension popup.</div></div>';
+  }
+
+  if((d.top_hosts||[]).length){
+    h+='<div class="wf-round"><div class="hd"><h3>Hosts seen with the browser</h3></div>'
+      +'<div class="wf-tools" style="grid-template-columns:1fr">';
+    h+=(d.top_hosts||[]).map(r=>'<div class="wf-tool flat"><div class="nm">'+wfEsc(r.host)+'</div>'
+      +'<div class="ft"><span class="wf-dot"></span>'+r.urls+' urls · '+r.params+' with params</div></div>').join('');
+    h+='</div></div>';
+  }
+
+  if((d.methods&&Object.keys(d.methods).length)){
+    h+='<div class="wf-round"><div class="hd"><h3>Requests by method</h3></div><div class="wf-tools">';
+    h+=Object.entries(d.methods).map(([m,n])=>'<div class="wf-tool flat"><div class="nm">'+wfEsc(m)+'</div>'
+      +'<div class="ft"><span class="wf-dot"></span>'+n+' records</div></div>').join('');
+    h+='</div></div>';
+  }
+
+  if((d.recent||[]).length){
+    h+='<div class="wf-round"><div class="hd"><h3>Most recent captures</h3></div><div class="wf-tools" '
+      +'style="grid-template-columns:1fr">';
+    h+=(d.recent||[]).slice().reverse().map(r=>'<div class="wf-tool flat">'
+      +'<div class="nm">'+wfEsc(r.method||'GET')+'</div>'
+      +'<div class="ds" style="word-break:break-all">'+wfEsc(r.url||'')+'</div>'
+      +'<div class="ft"><span class="wf-dot"></span>'+capAgo(r.ts)+'</div></div>').join('');
+    h+='</div></div>';
+  }
+  root.innerHTML=h;
+}
+
+/* ---------------- refresh loop ---------------- */
+let lastSeq=0, phasesCache=[];
+async function refresh(first){
+  let s;
+  try{ s=await api('/api/state?since='+(first?0:lastSeq)
+      +(state.eng?'&eng='+encodeURIComponent(state.eng):'')); }catch(e){ return }
+  lastSeq=s.manager.seq||0;
+  state.eng=s.selected||state.eng;
+  state.statuses=s.statuses||{};
+  state.counts=s.counts||{};
+  phasesCache=s.phases||[];
+  const cur=s.manager&&s.manager.current;
+  state.attackRunning=(cur&&cur.kind==='attack')?cur.tool:'';
+  state.running=s.running||{};
+  $('#engPill').innerHTML=state.eng?`<b>${esc(s.domain||state.eng)}</b>`:'no engagement';
+  const g=s.gov;
+  $('#govPill').innerHTML=`<b>${esc(g.profile)}</b> · ${g.jobs} job${g.jobs>1?'s':''} · ${g.max_rss_mb} MB`;
+  $('#govPill').title=`nice ${g.nice} · ionice ${g.ionice_class} · ffuf -t ${g.knobs.ffuf_threads} · `
+    +`httpx ${g.knobs.httpx_threads} · nuclei -rl ${g.knobs.nuclei_rate} · load ${(s.load.loadavg||[]).join(' ')}`;
+  $('#logSub').textContent=s.manager.busy?'running…':'idle';
+  $('#ver').textContent=phasesCache.length+' phases';
+  renderStats(); renderPhases(phasesCache);
+  if(first){ await loadMe(); await loadProfileChoice(); }
+  if(first) await loadScope();
+  if(first||state.view==='artifacts') await loadFiles();
+  const busy=!!s.manager.busy, stopping=!!s.manager.stopping;
+  ['#btn-recon','#btn-passive','#btn-active','#btn-all'].forEach(sel=>{const el=$(sel); if(el) el.disabled=busy});
+  const stopBtn=$('#btn-stop');
+  stopBtn.style.display=busy?'':'none';
+  stopBtn.disabled=stopping;
+  stopBtn.textContent=stopping?'Stopping…':'■ Stop';
+  const before=$('#log').children.length;
+  (s.manager.events||[]).forEach(logLine);
+  if(first && !s.manager.events.length){
+    $('#log').innerHTML='<div class="empty">No run yet. Pick an engagement, then press Recon.</div>';
+  } else if($('#log').children.length>before){
+    const empty=$('#log .empty');
+    if(empty) empty.remove();          // history arrived: drop the placeholder
+  }
+}
+const VIEWS=['workflow','capture','projects','artifacts','tips','explain','settings'];
+const initial=(location.hash||'').replace('#','');
+try{state.eng=localStorage.getItem('reconx.eng')||null}catch(e){}
+refresh(true).then(()=>{
+  showView(VIEWS.includes(initial)?initial:(state.eng?'workflow':'projects'));
+  if(!initial||initial==='projects') loadProjects();
+  // ?new=1 opens the create form straight away (bookmarkable "add project")
+  if(new URLSearchParams(location.search).get('new')==='1') $('#newProjectBtn').click();
+  // ?q=… asks a question on load (shareable "ask this engagement" links)
+  const seedQ=new URLSearchParams(location.search).get('q');
+  if(seedQ && state.eng){ showView('explain'); $('#askInput').value=seedQ; sendAsk(); }
+});
+setInterval(()=>refresh(false),2500);
+setInterval(()=>{ if((state.running||{}).busy && state.view==='workflow') loadWorkflow(); }, 3000);
+window.addEventListener('hashchange',()=>{
+  const h=(location.hash||'').replace('#','');
+  showView(VIEWS.includes(h)?h:'home');
+});
+</script></body></html>"""
+
+
+
+AUTH_STYLE = """
+:root{--bg:#0b0e13;--surface:#11161f;--surface2:#171f2b;--line:#1e2733;--line2:#27333f;
+--text:#e6edf6;--muted:#8b9bb0;--faint:#63748a;--accent:#34d399;--danger:#f87171;
+--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:
+radial-gradient(1200px 600px at 50% -10%,#12202c 0%,#0b0e13 55%);color:var(--text);
+font:14px/1.55 var(--sans);padding:24px}
+.card{width:100%;max-width:420px;background:var(--surface);border:1px solid var(--line);
+border-radius:16px;padding:30px 30px 26px;box-shadow:0 24px 70px rgba(0,0,0,.45)}
+.brand{display:flex;align-items:baseline;gap:2px;font:600 19px/1 var(--sans);margin-bottom:6px}
+.brand em{font-style:normal;color:var(--accent)}
+h1{font:600 17px var(--sans);margin:16px 0 4px}
+p.sub{color:var(--muted);font-size:13px;margin:0 0 22px;line-height:1.6}
+label{display:block;font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.9px;
+color:var(--faint);margin:14px 0 6px}
+input{width:100%;background:#0d1218;border:1px solid var(--line2);border-radius:9px;
+padding:11px 12px;color:var(--text);font:14px var(--sans);outline:none}
+input:focus{border-color:#3d5064;background:#0f151d}
+button{width:100%;margin-top:20px;padding:11px 14px;border-radius:9px;cursor:pointer;
+background:#12351f;border:1px solid #1f6f3f;color:#b8f5cd;font:600 14px var(--sans)}
+button:hover{background:#15452a}
+button:disabled{opacity:.6;cursor:progress}
+.err{margin-top:14px;padding:10px 12px;border-radius:8px;background:#2e1414;border:1px solid #5c2626;
+color:#fca5a5;font-size:12.5px;display:none}
+.ok{margin-top:14px;padding:10px 12px;border-radius:8px;background:#0f2b22;border:1px solid #1c5a44;
+color:#a7f3d0;font-size:12.5px;display:none}
+.foot{margin-top:18px;color:var(--faint);font-size:12.5px;text-align:center}
+a{color:var(--accent);text-decoration:none}
+.hintline{font-size:12px;color:var(--faint);margin-top:6px}
+"""
+
+
+def auth_page(mode: str, settings: dict | None = None) -> str:
+    """Login or register page. Self-contained: no JS framework, no CDN."""
+    settings = settings or {}
+    register = mode == "register"
+    first = bool(settings.get("bootstrap"))
+    title = "Create the first account" if (register and first) else (
+        "Create an account" if register else "Sign in")
+    lead = ("This dashboard has no accounts yet. The account you create now is the "
+            "admin and owns this instance."
+            if (register and first) else
+            "Register to use this dashboard." if register else
+            "Sign in to reconx. Sessions last 7 days.")
+    invite_field = ""
+    if register and not first:
+        invite_field = ('<label for="invite">Invite code</label>'
+                        '<input id="invite" name="invite" autocomplete="off" placeholder="required unless the admin opened registration">')
+    email_field = ('<label for="email">Email (optional)</label>'
+                   '<input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com">'
+                   if register else "")
+    button = "Create account" if register else "Sign in"
+    alt = ('<div class="foot">Already have an account? <a href="login">Sign in</a></div>'
+           if register else
+           '<div class="foot">No account? <a href="register">Register</a></div>')
+    action = "register" if register else "login"
+    extra = ('<div class="hintline">Passwords are hashed with scrypt. Minimum 10 characters, '
+             'usernames 3-32 chars (a-z 0-9 _ . -).</div>' if register else "")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · reconx</title><style>{AUTH_STYLE}</style></head><body>
+<form class="card" id="f" autocomplete="on">
+  <div class="brand">re<em>con</em>x</div>
+  <h1>{title}</h1>
+  <p class="sub">{lead}</p>
+  <label for="username">Username</label>
+  <input id="username" name="username" autocapitalize="none" autocomplete="username" required>
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="{'new-password' if register else 'current-password'}" required>
+  {email_field}
+  {invite_field}
+  {extra}
+  <button id="go" type="submit">{button}</button>
+  <div class="err" id="err"></div>
+  <div class="ok" id="ok"></div>
+  {alt}
+</form>
+<script>
+const f=document.getElementById('f'),err=document.getElementById('err'),ok=document.getElementById('ok'),
+      go=document.getElementById('go');
+f.addEventListener('submit',async e=>{{
+  e.preventDefault();err.style.display='none';ok.style.display='none';go.disabled=true;
+  const body={{username:f.username.value.trim(),password:f.password.value,
+    email:(f.email?f.email.value:''),invite:(f.invite?f.invite.value:'')}};
+  try{{
+    const r=await fetch('api/{action}',{{method:'POST',headers:{{'content-type':'application/json'}},
+      body:JSON.stringify(body),credentials:'same-origin'}});
+    const d=await r.json().catch(()=>({{}}));
+    if(!r.ok||!d.ok){{err.textContent=d.message||('request failed ('+r.status+')');err.style.display='block';go.disabled=false;return}}
+    ok.textContent='Signed in as '+d.user.username+' — loading…';ok.style.display='block';
+    location.href='./';
+  }}catch(ex){{err.textContent=String(ex.message||ex);err.style.display='block';go.disabled=false}}
+}});
+</script></body></html>"""
+
+
+def classify_scope(value: str) -> tuple[str, str]:
+    """Classify a user-entered scope entry.
+
+    Returns (kind, normalised_value) where kind is one of:
+      wildcard  - an apex domain; the caller adds both apex and *.apex
+      subdomain - a specific host
+      cidr      - an IP range
+    """
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("enter a domain, a subdomain or a CIDR range")
+    if "/" in raw and "://" not in raw:
+        import ipaddress
+
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"{raw!r} is not a valid CIDR range") from exc
+        return "cidr", str(net)
+    host = normalise(raw)
+    if not host or " " in host:
+        raise ValueError("that does not look like a domain")
+    if host.replace(".", "").isdigit():
+        raise ValueError("use a CIDR range for IP scope, e.g. 203.0.113.0/24")
+    if "." not in host or not host.split(".")[-1].isalpha():
+        raise ValueError("need a dotted domain, e.g. example.com or api.example.com")
+    if any(len(label) > 63 for label in host.split(".")):
+        raise ValueError("domain label too long")
+    # an apex has two labels; anything deeper is treated as a specific host
+    labels = [l for l in host.split(".") if l]
+    is_apex = len(labels) == 2 or (labels[-2] in {"co", "com", "org", "net", "ac", "gov"}
+                                   and len(labels) == 3)
+    return ("wildcard" if is_apex else "subdomain"), host
+
+
+COUNT_KEYS = {
+    "subdomains": "subs_all.txt", "live": "alive.txt", "urls": "urls_all.txt",
+    "params": "params.txt", "secrets": "secrets.txt",
+    "takeovers": "takeover_candidates.txt", "ports": "ports_open.txt",
+    "dirs": "dirs.txt",
+}
+
+
+def project_rows(base: Path, current: str | None = None,
+                 owner: str | None = None) -> list[dict]:
+    """One row per project for the Projects tab: identity, scope, quick stats."""
+    rows = []
+    for entry in Engagement.list_all(base):
+        if owner is not None and (entry.get("owner") or "local") != owner.lower():
+            continue          # projects are private to the account that made them
+        slug = entry.get("slug")
+        try:
+            eng = Engagement.find(base, slug)
+        except FileNotFoundError:
+            continue
+        counts = eng.counts()
+        stats = {key: counts.get(name, 0)
+                 for key, name in COUNT_KEYS.items() if counts.get(name)}
+        try:
+            size = sum(f.stat().st_size for f in eng.artifacts.rglob("*") if f.is_file())
+        except OSError:
+            size = 0
+        rows.append({
+            **entry,
+            "scope": eng.scope.as_list(),
+            "stats": stats,
+            "artifacts_bytes": size,
+            "counts": counts,
+            "phases_done": len(entry.get("phases_done") or []),
+            "selected": slug == current,
+        })
+    return rows
+
+
+def _parse_rounds(raw) -> list[int]:
+    """Accept "1,3,5", "1-6", "3" or a list; return the round numbers."""
+    if isinstance(raw, (list, tuple)):
+        return [int(r) for r in raw if str(r).strip()]
+    rounds: list[int] = []
+    for chunk in str(raw or "").replace(" ", "").split(","):
+        if not chunk:
+            continue
+        if "-" in chunk:
+            try:
+                start, end = chunk.split("-", 1)
+                rounds.extend(range(int(start), int(end) + 1))
+            except ValueError:
+                continue
+        else:
+            try:
+                rounds.append(int(chunk))
+            except ValueError:
+                continue
+    return sorted(set(r for r in rounds if 1 <= r <= 11))
+
+
+def _install_groups(scope: str, rounds: list[int]) -> list[dict]:
+    """Missing tools grouped the way the workflow presents them."""
+    groups: list[dict] = []
+    if scope in ("round", "rounds", "workflow", "all"):
+        wanted = rounds or list(range(1, 12))
+        for spec in workflow_mod.ROUNDS:
+            if spec["round"] not in wanted:
+                continue
+            keys = [k for k in spec["tools"] if registry.installable(k)]
+            plan = registry.plan_install(keys)
+            present = [{"tool": k, "bins": list(registry.get(k).bins)}
+                       for k in keys if registry.available(k)]
+            groups.append({
+                "kind": "round", "round": spec["round"], "title": spec["title"],
+                "entries": plan, "present": present,
+            })
+    if scope in ("attack", "all"):
+        from . import attacktools as attack_mod
+
+        keys = [k for k in attack_mod.TOOLS if registry.installable(k)]
+        plan = registry.plan_install(keys)
+        present = [{"tool": k} for k in keys if registry.available(k)]
+        groups.append({"kind": "attack", "round": 14,
+                       "title": "Attack tools", "entries": plan, "present": present})
+    return groups
+
+
+def _selected_eng(base: Path, slug: str | None,
+                  owner: str | None = None) -> Engagement | None:
+    """Resolve an engagement, refusing anything the caller does not own.
+
+    ``owner=None`` is the CLI/background path (no account); every HTTP handler
+    passes the signed-in username so one account can never open another's
+    project — not even by guessing the slug.
+    """
+    if slug:
+        try:
+            eng = Engagement.find(base, slug)
+        except FileNotFoundError:
+            return None
+        if owner is not None and not eng.owned_by(owner):
+            return None                     # indistinguishable from "not found"
+        return eng
+    engs = [e for e in Engagement.list_all(base)
+            if owner is None or (e.get("owner") or "local") == owner.lower()]
+    if not engs:
+        return None
+    try:
+        return Engagement.find(base, engs[0]["slug"])
+    except FileNotFoundError:
+        return None
+
+class RateLimiter:
+    """Sliding-window limiter for /api/* so a runaway script cannot hammer the box."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, per_min: int) -> tuple[bool, int]:
+        if per_min <= 0:
+            return True, 0
+        now = time.time()
+        with self._lock:
+            window = [t for t in self._hits.get(key, []) if now - t < 60]
+            if len(window) >= per_min:
+                retry = max(1, int(60 - (now - window[0])) + 1)
+                self._hits[key] = window
+                return False, retry
+            window.append(now)
+            self._hits[key] = window
+            return True, 0
+
+
+LIMITER = RateLimiter()
+
+
+class Handler(BaseHTTPRequestHandler):
+    """HTTP surface: auth pages, session-gated API, and the SPA."""
+
+    server_version = "reconx"
+    base: Path = Path(".").resolve()
+    profile: str = "auto"
+    jobs: int | None = None
+    token: str | None = None          # API token (automation); bypasses login
+    auth: Auth | None = None
+    cookie_path: str = "/"
+
+    # ------------------------------------------------------------------ auth
+    def _client_ip(self) -> str:
+        return (self.headers.get("x-real-ip")
+                or (self.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+                or self.client_address[0])
+
+    def _session_cookie(self) -> str | None:
+        return parse_cookie(self.headers.get("cookie"), "reconx_session")
+
+    def _user(self, qs: dict | None = None):
+        """Session cookie first, then the API token. Returns (user|None, session_row|None)."""
+        token = self._session_cookie()
+        if token and self.auth:
+            row = self.auth.session(token)
+            user = self.auth.user_for_token(token) if row else None
+            if user:
+                return user.public | {"via": "session", "owner": user.username}, row
+        api = self.headers.get("x-reconx-token")
+        if not api:
+            query_token = (qs or {}).get("token")
+            api = query_token[0] if isinstance(query_token, list) else query_token
+        if not api:
+            auth_header = self.headers.get("authorization") or ""
+            if auth_header.lower().startswith("bearer "):
+                api = auth_header.split(" ", 1)[1].strip()
+        if api:
+            if self.token and hmac.compare_digest(api, self.token):
+                # an operator credential, not a person: it operates "local" work
+                return {"username": "api", "role": "admin", "email": "",
+                        "via": "token", "owner": "local"}, None
+            if self.auth:
+                user, key_id = self.auth.user_for_api_key(api)
+                if user:
+                    return (user.public | {"via": "api-key", "key": key_id,
+                                       "owner": user.username}), None
+        return None, None
+
+    def _csrf_ok(self, row: dict | None) -> bool:
+        if row is None:                       # token-authenticated call: no CSRF needed
+            return True
+        sent = self.headers.get("x-reconx-csrf") or ""
+        return bool(sent) and hmac.compare_digest(sent, row.get("csrf", ""))
+
+    def _gate(self, qs: dict | None = None, api: bool = True):
+        user, row = self._user(qs)
+        if user:
+            self._row = row
+            return user
+        if api:
+            self._json({"error": "authentication required", "login": "login"}, 401)
+        else:
+            self._redirect("login")
+        return None
+
+    def _prefix(self) -> str:
+        """Reverse-proxy mount point, e.g. /reconx (set by nginx)."""
+        raw = (self.headers.get("x-forwarded-prefix") or "").rstrip("/")
+        return raw if raw.startswith("/") and "//" not in raw else ""
+
+    def _base(self) -> str:
+        """Absolute URL prefix for redirects and cookies."""
+        return (self._prefix() or "") + "/"
+
+    def _redirect(self, where: str) -> None:
+        self.send_response(302)
+        self.send_header("location", f"{self._base()}{where.lstrip('/')}")
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def _set_session_header(self) -> tuple[str, str]:
+        return ("set-cookie", f"reconx_session={{token}}; HttpOnly; SameSite=Lax; "
+                              f"Path={self._base()}; Max-Age={7*24*3600}")
+
+    def _cookie_headers(self, token: str | None) -> list[tuple[str, str]]:
+        if token is None:
+            return [("set-cookie", f"reconx_session=; Path={self._base()}; Max-Age=0")]
+        return [("set-cookie", f"reconx_session={token}; HttpOnly; SameSite=Lax; "
+                               f"Path={self._base()}; Max-Age={7*24*3600}")]
+
+    # ------------------------------------------------------------------ output
+    # A browser extension's popup and service worker are a different origin
+    # (moz-extension:// / chrome-extension://). Without these headers a cross-origin
+    # fetch with an Authorization header is a preflight the browser never gets an
+    # answer to, and the extension reports a connection failure with no clue why.
+    EXTENSION_SCHEMES = ("moz-extension://", "chrome-extension://", "safari-web-extension://")
+
+    def _cors_headers(self) -> list[tuple[str, str]]:
+        origin = (self.headers.get("origin") or "").strip()
+        if not origin:
+            return []
+        if not origin.lower().startswith(self.EXTENSION_SCHEMES):
+            return []
+        return [
+            ("access-control-allow-origin", origin),
+            ("access-control-allow-credentials", "true"),
+            ("vary", "origin"),
+        ]
+
+    def _json(self, payload: dict, status: int = 200, extra_headers: list[tuple[str, str]] | None = None) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        for header, value in (extra_headers or []) + self._cors_headers():
+            self.send_header(header, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        """Answer CORS preflights from the extension instead of BaseHTTPRequestHandler's 501."""
+        self.send_response(204)
+        headers = self._cors_headers() + [
+            ("access-control-allow-methods", "GET, POST, OPTIONS"),
+            ("access-control-allow-headers", "authorization, content-type, x-csrf-token, accept"),
+            ("access-control-max-age", "600"),
+            ("content-length", "0"),
+        ]
+        for header, value in headers:
+            self.send_header(header, value)
+        self.end_headers()
+
+    def _bytes(self, data: bytes, filename: str,
+               content_type: str = "application/octet-stream") -> None:
+        """Ship a file to the browser (the extension zip)."""
+        self.send_response(200)
+        self.send_header("content-type", content_type)
+        self.send_header("content-disposition", f'attachment; filename="{filename}"')
+        self.send_header("cache-control", "no-store, max-age=0")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _html(self, text: str) -> None:
+        body = text.encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/html; charset=utf-8")
+        # The whole UI ships in this response: a cached copy means a tab runs an older
+        # dashboard than the server it talks to, which is how "Create key" can vanish.
+        self.send_header("cache-control", "no-store, max-age=0")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt: str, *args) -> None:  # keep the journal clean
+        pass
+
+    # --------------------------------------------------------------------- GET
+    def _rate_gate(self, path: str) -> bool:
+        """One sliding-window check for every /api call, login included."""
+        if not path.startswith("/api/"):
+            return True
+        ok, retry = LIMITER.allow(self._client_ip(), settings_mod.load().api_rate())
+        if ok:
+            return True
+        self._json({"ok": False, "error": "rate limited", "retry_after": retry}, 429,
+                   extra_headers=[("retry-after", str(retry))])
+        return False
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        path = parsed.path.rstrip("/") or "/"
+        if not self._rate_gate(path):
+            return
+
+        if path in ("/login", "/register"):
+            settings = self.auth.settings() if self.auth else {}
+            if not settings.get("bootstrap") and path == "/register":
+                # second account on: still allowed, the page explains the invite rule
+                pass
+            return self._html(auth_page("register" if path == "/register" else "login", settings))
+
+        if path == "/logout":
+            if self.auth:
+                self.auth.end_session(self._session_cookie() or "")
+            self.send_response(302)
+            for header, value in self._cookie_headers(None):
+                self.send_header(header, value)
+            self.send_header("location", self._base())
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+
+        if path == "/api/ping":
+            # No auth on purpose: the extension must be able to prove the server URL is
+            # reachable before blaming the API key for everything.
+            return self._json({"ok": True, "service": "reconx", "version": __version__})
+
+        user = self._gate(qs, api=path.startswith("/api/"))
+        if user is None:
+            return
+
+        if path in ("/", "/index.html"):
+            return self._html(PAGE)
+
+        if path == "/api/projects":
+            mine = _selected_eng(self.base, qs.get("eng", [None])[0], owner=user.get("owner") or user["username"])
+            current = mine.name if mine else None
+            rows = project_rows(self.base, current, owner=user.get("owner") or user["username"])
+            return self._json({"projects": rows, "selected": current,
+                               "total": len(rows)})
+        if path == "/api/workflow":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"engagement": "", "rounds": [], "decisions": [],
+                                   "attack": []}, 404)
+            return self._json(workflow_mod.build(eng))
+        if path == "/api/install/plan":
+            scope = (qs.get("scope", ["all"])[0] or "all").lower()
+            rounds = _parse_rounds(qs.get("rounds", qs.get("round", [""]))[0])
+            groups = _install_groups(scope, rounds)
+            return self._json({"ok": True, "scope": scope, "rounds": rounds,
+                               "groups": groups,
+                               "missing": sum(len(g["entries"]) for g in groups),
+                               "installed": sum(1 for g in groups for e in g.get("present", []))})
+
+        if path == "/api/capture":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            return self._json({"ok": True, **ingest_mod.overview(eng)})
+        if path == "/api/ingest/status":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            return self._json({"ok": True, **ingest_mod.status(eng)})
+        if path == "/api/extension/info":
+            return self._json({"ok": True, **extension_mod.available()})
+        if path == "/api/extension":
+            try:
+                data = extension_mod.build_zip()
+            except FileNotFoundError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 404)
+            return self._bytes(data, extension_mod.filename(), "application/zip")
+        if path == "/api/state":
+            return self._json(self._state(int(qs.get("since", ["0"])[0] or 0),
+                                          qs.get("eng", [None])[0],
+                                          owner=user.get("owner") or user["username"]))
+        if path == "/api/artifacts":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0], owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"files": []}, 404)
+            files = []
+            for file_path in sorted(eng.artifacts.rglob("*")):
+                if file_path.is_file() and not file_path.name.startswith("."):
+                    rel = str(file_path.relative_to(eng.artifacts))
+                    entry = {"name": rel, "size": file_path.stat().st_size}
+                    if file_path.suffix in (".txt", ".jsonl", ".json", ".log"):
+                        entry["lines"] = count_lines(file_path)
+                    files.append(entry)
+            return self._json({"files": files[:400]})
+        if path == "/api/artifact":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0], owner=user.get("owner") or user["username"])
+            name = qs.get("name", [""])[0]
+            if not eng:
+                return self._json({"preview": "", "error": "not found"}, 404)
+            if not name:
+                return self._json({"preview": ""}, 400)
+            target = (eng.artifacts / name).resolve()
+            if not str(target).startswith(str(eng.artifacts.resolve())):
+                return self._json({"preview": "", "error": "path outside engagement"}, 403)
+            if not target.is_file():
+                return self._json({"preview": "", "error": "not found"}, 404)
+            with target.open("rb") as fh:
+                data = fh.read(MAX_PREVIEW)
+            return self._json({"preview": data.decode("utf-8", "replace"),
+                               "truncated": target.stat().st_size > MAX_PREVIEW})
+        if path == "/api/tips":
+            return self._json({"tips": [card.as_dict() for card in tips_mod.TIPS]})
+        if path == "/api/explain/status":
+            return self._json(explain_mod.resolve_config(
+                username=user.get("owner") or user["username"]).describe())
+        if path == "/api/report":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0], owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"report": ""}, 404)
+            return self._json({"report": report_mod.build(eng)})
+        if path == "/api/me":
+            settings = self.auth.settings() if self.auth else {}
+            return self._json({"user": user, "settings": settings,
+                               "csrf": (self._row or {}).get("csrf"),
+                               "users": self.auth.list_users() if user.get("role") == "admin" else []})
+        if path == "/api/scope":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0], owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"error": "unknown engagement"}, 404)
+            return self._json({"eng": eng.name, "domain": eng.domain,
+                               "entries": eng.scope.as_list()})
+        if path == "/api/settings":
+            host = settings_mod.load()
+            mine = settings_mod.user_store(user.get("owner") or user["username"])
+            public = mine.public()
+            public["ratelimit"] = host.ratelimit()      # limits are host policy
+            owner = user.get("owner") or user["username"]
+            return self._json({
+                "settings": public,
+                "governor": engine.governor_preview(host.preferred_profile(),
+                                                    host.preferred_jobs()),
+                "admin": user.get("role") == "admin",
+                "account": owner,
+                "scope": "host" if owner in settings_mod.LOCAL_OWNERS else "account",
+            })
+        if path == "/api/skill":
+            from . import skills as skills_mod
+
+            state = skills_mod.status()
+            markdown = skills_mod.render_skill() if qs.get("markdown", ["0"])[0] == "1" else ""
+            return self._json({"status": state, "name": skills_mod.SKILL_NAME,
+                               "markdown": markdown})
+        if path == "/api/keys":
+            return self._json({"keys": self.auth.list_keys(user["username"])
+                               if user.get("via") != "token" else self.auth.list_keys(),
+                               "all": user.get("role") == "admin"})
+        return self._json({"error": "not found"}, 404)
+
+    # -------------------------------------------------------------------- POST
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if not self._rate_gate(path):
+            return
+        length = int(self.headers.get("content-length", "0") or 0)
+        # A browser batch is bulk data, not a form post: allow 2 MB on the ingest path
+        # and keep every other write at 200 kB.
+        cap = 2_000_000 if path == "/api/ingest" else 200_000
+        if length > cap:
+            return self._json({"ok": False, "message": "payload too large"}, 413)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            return self._json({"ok": False, "message": "bad json"}, 400)
+
+        # ---- open endpoints
+        if path == "/api/login":
+            try:
+                user = self.auth.verify(str(body.get("username", "")),
+                                        str(body.get("password", "")), self._client_ip())
+            except AuthError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 401)
+            token, csrf = self.auth.start_session(user, self._client_ip())
+            return self._json({"ok": True, "user": user.public, "csrf": csrf},
+                              extra_headers=self._cookie_headers(token))
+        if path == "/api/register":
+            try:
+                user = self.auth.register(str(body.get("username", "")),
+                                          str(body.get("password", "")),
+                                          str(body.get("email", "")),
+                                          str(body.get("invite", "")), self._client_ip())
+            except AuthError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            token, csrf = self.auth.start_session(user, self._client_ip())
+            return self._json({"ok": True, "user": user.public, "csrf": csrf},
+                              extra_headers=self._cookie_headers(token))
+
+        # ---- everything else needs a session or an API key
+        user = self._gate(None, api=True)
+        if user is None:
+            return
+        write_actions = {"/api/run", "/api/explain", "/api/logout", "/api/engagement",
+                         "/api/scope", "/api/scope/remove", "/api/settings", "/api/password",
+                         "/api/keys", "/api/keys/revoke", "/api/stop",
+                         "/api/projects/archive", "/api/ask", "/api/skill/install",
+                         "/api/ingest", "/api/attack/run", "/api/tool/run"}
+        if path in write_actions and not self._csrf_ok(self._row):
+            return self._json({"ok": False, "message": "missing or invalid CSRF token"}, 403)
+
+        if path == "/api/logout":
+            self.auth.end_session(self._session_cookie() or "")
+            return self._json({"ok": True}, extra_headers=self._cookie_headers(None))
+        if path == "/api/password":
+            try:
+                self.auth.change_password(user["username"], str(body.get("current", "")),
+                                          str(body.get("new", "")))
+            except AuthError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            self.auth.audit("password_change", user["username"], self._client_ip())
+            return self._json({"ok": True})
+        if path == "/api/tool/run":
+            owner = user.get("owner") or user["username"]
+            eng = _selected_eng(self.base, str(body.get("eng") or "") or None, owner=owner)
+            if eng is None:
+                return self._json({"ok": False, "message": "no engagement for this account"}, 404)
+            kind = str(body.get("kind") or "attack").strip()
+            key = str(body.get("tool") or "").strip()
+            target = str(body.get("target") or "").strip() or None
+            if target:
+                try:
+                    eng.scope.require(normalise(target))
+                except Exception as exc:  # noqa: BLE001
+                    return self._json({"ok": False, "message": str(exc)}, 400)
+            ok, message = MANAGER.start_tool(eng, kind, key, target,
+                                             username=user["username"])
+            if ok:
+                self.auth.audit(f"{kind}_tool_run", user["username"], self._client_ip())
+            return self._json({"ok": ok, "message": message, "tool": key, "kind": kind,
+                               "target": target or ""}, 200 if ok else 409)
+        if path == "/api/install":
+            scope = str(body.get("scope") or "all").lower()
+            rounds = body.get("rounds") or []
+            if isinstance(rounds, str):
+                rounds = _parse_rounds(rounds)
+            groups = _install_groups(scope, [int(r) for r in rounds])
+            entries = [e for group in groups for e in group["entries"]]
+            if not entries:
+                return self._json({"ok": True, "started": 0,
+                                   "message": "everything needed is already installed"})
+            if body.get("dry_run"):
+                return self._json({"ok": True, "dry_run": True, "entries": entries})
+            started, message = self.manager.start_install(entries, label=f"install ({scope})",
+                                                          username=user["username"])
+            if not started:
+                return self._json({"ok": False, "message": message}, 409)
+            return self._json({"ok": True, "started": len(entries)})
+
+        if path == "/api/attack/run":
+            owner = user.get("owner") or user["username"]
+            eng = _selected_eng(self.base, str(body.get("eng") or "") or None, owner=owner)
+            if eng is None:
+                return self._json({"ok": False, "message": "no engagement for this account"}, 404)
+            tool_key = str(body.get("tool") or "").strip()
+            target = str(body.get("target") or "").strip() or None
+            if target:                       # refuse out-of-scope before anything runs
+                try:
+                    eng.scope.require(normalise(target))
+                except Exception as exc:     # noqa: BLE001
+                    return self._json({"ok": False, "message": str(exc)}, 400)
+            ok, message = MANAGER.start_tool(eng, "attack", tool_key, target,
+                                             username=user["username"])
+            if ok:
+                self.auth.audit("attack_run", user["username"], self._client_ip())
+            return self._json({"ok": ok, "message": message,
+                               "tool": tool_key, "target": target or ""},
+                              200 if ok else 409)
+        if path == "/api/ingest":
+            return self._handle_ingest(body, user)
+        if path == "/api/projects/archive":
+            return self._handle_archive(body, user)
+        if path == "/api/stop":
+            ok, message = MANAGER.stop()
+            self.auth.audit("run_stop", user["username"], self._client_ip(), ok=ok)
+            return self._json({"ok": ok, "message": message}, 200 if ok else 409)
+        if path == "/api/settings":
+            host = settings_mod.load()
+            mine = settings_mod.user_store(user.get("owner") or user["username"])
+            changed: list[str] = []
+
+            # API keys and the LLM choice belong to the signed-in account: a
+            # non-admin can set their own key and never touches another's.
+            if isinstance(body.get("keys"), dict):
+                for name, value in body["keys"].items():
+                    if mine.set_key(str(name), str(value or "")):
+                        changed.append(f"key:{name}")
+            if isinstance(body.get("llm"), dict):
+                mine.update_llm(body["llm"])
+                changed.append("llm")
+
+            # Everything that affects the host needs admin: limits and policy.
+            host_changes = isinstance(body.get("ratelimit"), dict) or \
+                "allow_open_registration" in body
+            if host_changes and user.get("role") != "admin":
+                if changed:
+                    self.auth.audit("settings_update", user["username"],
+                                    self._client_ip(), changed=changed, scope="account")
+                    return self._json({"ok": True, "changed": changed,
+                                       "settings": mine.public(), "account": user["username"],
+                                       "note": "host limits are admin-only; your keys were saved"})
+                return self._json({"ok": False,
+                                   "message": "host limits are admin-only — your API keys are "
+                                              "personal and can be saved from this page"}, 403)
+
+            if isinstance(body.get("ratelimit"), dict):
+                host.update_ratelimit(body["ratelimit"])
+                changed.append("ratelimit")
+            if "allow_open_registration" in body:
+                self.auth.set_open_registration(bool(body["allow_open_registration"]))
+                changed.append("allow_open_registration")
+
+            self.auth.audit("settings_update", user["username"], self._client_ip(),
+                            changed=changed)
+            public = mine.public()
+            public["ratelimit"] = host.ratelimit()
+            return self._json({"ok": True, "changed": changed, "settings": public,
+                               "account": user["username"],
+                               "governor": engine.governor_preview(host.preferred_profile(),
+                                                                   host.preferred_jobs())})
+        if path == "/api/skill":
+            from . import skills as skills_mod
+
+            state = skills_mod.status()
+            markdown = skills_mod.render_skill() if qs.get("markdown", ["0"])[0] == "1" else ""
+            return self._json({"status": state, "name": skills_mod.SKILL_NAME,
+                               "markdown": markdown})
+        if path == "/api/keys":
+            token, record = self.auth.create_key(user["username"],
+                                                 str(body.get("name") or "automation"))
+            return self._json({"ok": True, "token": token, "key": record,
+                               "note": "this token is shown once — store it now"})
+        if path == "/api/keys/revoke":
+            ok = self.auth.revoke_key(str(body.get("id", "")),
+                                      None if user.get("role") == "admin" else user["username"])
+            return self._json({"ok": ok}, 200 if ok else 404)
+        if path == "/api/engagement":
+            return self._handle_new_engagement(body, user)
+        if path == "/api/scope":
+            return self._handle_scope(body, user)
+        if path == "/api/scope/remove":
+            return self._handle_scope_remove(body, user)
+        if path == "/api/skill/install":
+            if user.get("role") != "admin":
+                return self._json({"ok": False, "message": "admin only"}, 403)
+            from . import skills as skills_mod
+
+            target = body.get("dir") or None
+            result = skills_mod.install(target, force=bool(body.get("force", True)))
+            self.auth.audit("skill_install", user["username"], self._client_ip(),
+                            path=result.get("path"), written=result.get("written"))
+            return self._json({"ok": True, **result,
+                               "status": skills_mod.status(target)})
+
+        if path == "/api/ask":
+            eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "unknown engagement"}, 404)
+            history = body.get("history") or []
+            if not isinstance(history, list):
+                history = []
+            try:
+                result = explain_mod.ask(eng, str(body.get("question", "")), history,
+                                         username=user.get("owner") or user["username"])
+            except explain_mod.LLMError as exc:
+                return self._json({"ok": True, "ready": False, "hint": str(exc),
+                                   "scope": eng.scope.summary()})
+            except ValueError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            self.auth.audit("ask", user["username"], self._client_ip(),
+                            eng=eng.name, refused=result.get("refused", False),
+                            blocked=result.get("blocked"))
+            return self._json({"ok": True, **result})
+
+        if path == "/api/explain":
+            return self._handle_explain(body, user)
+
+        if path != "/api/run":
+            return self._json({"ok": False, "message": "not found"}, 404)
+
+        eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
+        if not eng:
+            return self._json({"ok": False, "message": "unknown engagement"}, 404)
+        numbers = body.get("phases") or [1, 3, 5, 7]
+        try:
+            numbers = [int(n) for n in numbers]
+        except (TypeError, ValueError):
+            return self._json({"ok": False, "message": "phases must be integers"}, 400)
+        bad = [n for n in numbers if n not in phases_mod.PHASES]
+        if bad:
+            return self._json({"ok": False, "message": f"unknown phases {bad}"}, 400)
+        active = bool(body.get("active")) or any(phases_mod.PHASES[n]["active"] for n in numbers)
+        if active and not body.get("allow_active"):
+            return self._json({"ok": False, "message": "active phases need allow_active:true"}, 403)
+
+        self.auth.audit("run", user["username"], self._client_ip(), eng=eng.name,
+                        phases=sorted(numbers), active=active)
+        ok, message = MANAGER.start(
+            eng, sorted(numbers), profile=body.get("profile") or self.profile,
+            jobs=body.get("jobs") or self.jobs, deep=bool(body.get("deep")),
+            active=active, inject=bool(body.get("inject")),
+            username=user["username"],
+        )
+        return self._json({"ok": ok, "message": message}, 200 if ok else 409)
+
+    # ------------------------------------------------------------- scope helpers
+    def _handle_new_engagement(self, body: dict, user: dict) -> None:
+        raw = str(body.get("domain", "")).strip()
+        try:
+            kind, host = classify_scope(raw)
+        except ValueError as exc:
+            return self._json({"ok": False, "message": str(exc)}, 400)
+        if kind == "cidr":
+            return self._json({"ok": False,
+                               "message": "start the engagement with a domain, then add the CIDR"}, 400)
+        extras, rejected = [], []
+        raw_scope = body.get("scope") or []
+        if isinstance(raw_scope, str):
+            raw_scope = [part.strip() for part in raw_scope.replace(",", "\n").splitlines()]
+        for item in raw_scope:
+            item = str(item).strip()
+            if not item:
+                continue
+            try:
+                extra_kind, extra_host = classify_scope(item)
+                extras.append(extra_host if extra_kind != "cidr" else extra_host)
+            except ValueError:
+                rejected.append(item)
+        try:
+            eng = Engagement.create(host, self.base, body.get("name") or None, extras,
+                                    owner=user.get("owner") or user["username"])
+        except ValueError as exc:
+            return self._json({"ok": False, "message": str(exc)}, 400)
+        self.auth.audit("engagement_create", user["username"], self._client_ip(),
+                        eng=eng.name, domain=eng.domain, kind=kind,
+                        extra=len(extras), rejected=len(rejected))
+        current = user.get("username")
+        rows = project_rows(self.base, eng.name, owner=user.get("owner") or user["username"])
+        new_row = next((r for r in rows if r["slug"] == eng.name), None)
+        return self._json({"ok": True, "eng": eng.name, "domain": eng.domain,
+                           "scope": eng.scope.as_list(), "rejected": rejected,
+                           "project": new_row, "projects": rows, "user": current,
+                           "engagements": Engagement.list_all(self.base)})
+
+    def _handle_ingest(self, body: dict, user: dict) -> None:
+        """Store browser-extension traffic for one engagement (scope enforced here)."""
+        owner = user.get("owner") or user["username"]
+        slug = str(body.get("engagement") or "").strip()
+        eng = _selected_eng(self.base, slug or None, owner=owner)
+        if eng is None:
+            return self._json({"ok": False,
+                               "message": "no engagement for this account "
+                                          f"(asked for {slug or 'the default one'})"}, 404)
+        urls = body.get("urls") or []
+        requests = body.get("requests") or []
+        if not isinstance(urls, list) or not isinstance(requests, list):
+            return self._json({"ok": False, "message": "urls and requests must be arrays"}, 400)
+        result = ingest_mod.ingest(
+            eng, urls, requests,
+            source=str(body.get("source") or "browser")[:32],
+            note=str(body.get("note") or "")[:200],
+        )
+        if result.accepted or result.requests_stored:
+            self.auth.audit("ingest", user["username"], self._client_ip())
+        return self._json({"ok": True, **result.as_dict(),
+                           "engagement": eng.domain, "slug": eng.name})
+
+    def _handle_archive(self, body: dict, user: dict) -> None:
+        if user.get("role") != "admin":
+            return self._json({"ok": False, "message": "admin only"}, 403)
+        eng = _selected_eng(self.base, str(body.get("eng") or ""), owner=user.get("owner") or user["username"])
+        if not eng:
+            return self._json({"ok": False, "message": "unknown engagement"}, 404)
+        if MANAGER.busy() and (MANAGER.current or {}).get("eng") == eng.name:
+            return self._json({"ok": False, "message": "stop the run before archiving"}, 409)
+        trash = self.base / ".trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        target = trash / f"{eng.name}-{int(time.time())}"
+        try:
+            eng.root.replace(target)
+        except OSError as exc:
+            return self._json({"ok": False, "message": f"could not move: {exc}"}, 500)
+        self.auth.audit("engagement_archive", user["username"], self._client_ip(),
+                        eng=eng.name, moved_to=str(target))
+        return self._json({"ok": True, "archived": eng.name, "moved_to": str(target),
+                           "projects": project_rows(self.base, owner=user.get("owner") or user["username"])})
+
+    def _handle_scope(self, body: dict, user: dict) -> None:
+        eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
+        if not eng:
+            return self._json({"ok": False, "message": "unknown engagement"}, 404)
+        try:
+            kind, host = classify_scope(str(body.get("value", "")))
+        except ValueError as exc:
+            return self._json({"ok": False, "message": str(exc)}, 400)
+        added: list[str] = []
+        if kind == "cidr":
+            if not eng.scope.allows(host):
+                eng.scope.add(host)
+                added.append(host)
+        elif kind == "wildcard":
+            for entry in (host, f"*.{host}"):
+                if not eng.scope.allows(entry):
+                    eng.scope.add(entry)
+                    added.append(entry)
+        else:
+            if not eng.scope.allows(host):
+                eng.scope.add(host)
+                added.append(host)
+        eng.save_scope()
+        covered_by = ""
+        if not added:
+            for existing in eng.scope.as_list():
+                if existing.startswith("*.") and host.endswith(existing[2:]):
+                    covered_by = existing
+                    break
+            covered_by = covered_by or "an existing entry"
+        self.auth.audit("scope_add", user["username"], self._client_ip(),
+                        eng=eng.name, kind=kind, entry=host, added=added)
+        return self._json({"ok": True, "added": added, "covered_by": covered_by,
+                           "entries": eng.scope.as_list(), "eng": eng.name})
+
+    def _handle_scope_remove(self, body: dict, user: dict) -> None:
+        eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
+        if not eng:
+            return self._json({"ok": False, "message": "unknown engagement"}, 404)
+        entry = str(body.get("entry", "")).strip().lower()
+        before = len(eng.scope.as_list())
+        eng.scope.entries = [e for e in eng.scope.entries if e != entry]
+        eng.scope.nets = [n for n in eng.scope.nets if str(n) != entry]
+        if len(eng.scope.as_list()) == before:
+            return self._json({"ok": False, "message": "entry not in scope"}, 404)
+        if not eng.scope.as_list():
+            return self._json({"ok": False, "message": "refusing to empty the scope"}, 400)
+        eng.save_scope()
+        self.auth.audit("scope_remove", user["username"], self._client_ip(),
+                        eng=eng.name, entry=entry)
+        return self._json({"ok": True, "entries": eng.scope.as_list()})
+
+    # --------------------------------------------------------------- API detail
+    def _handle_explain(self, body: dict, user: dict) -> None:
+        eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
+        if not eng:
+            return self._json({"error": "unknown engagement"}, 404)
+        try:
+            if body.get("artifact"):
+                result = explain_mod.explain_artifact(eng, str(body["artifact"]),
+                                                      username=user.get("owner") or user["username"])
+            elif body.get("text"):
+                result = explain_mod.explain_finding(eng, str(body["text"])[:20000],
+                                                     username=user.get("owner") or user["username"])
+            else:
+                result = explain_mod.explain_summary(eng, username=user.get("owner") or user["username"])
+        except FileNotFoundError as exc:
+            return self._json({"error": str(exc)}, 404)
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 403)
+        except explain_mod.LLMError as exc:
+            return self._json({"error": f"provider error: {exc}"}, 502)
+        payload = {k: result.get(k) for k in ("text", "cached", "model", "cards", "usage")}
+        if result.get("ready") is False:
+            payload["hint"] = result.get("hint")
+        return self._json(payload)
+
+    def _history(self, eng: Engagement, limit: int = 25) -> list[dict]:
+        """Recent tool calls, so the log pane is not empty before the first run."""
+        path = eng.logs / "commands.jsonl"
+        if not path.exists():
+            return []
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-limit:]
+        except OSError:
+            return []
+        out = []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("skipped"):
+                continue
+            out.append({"kind": "cmd", "label": row.get("phase"), "rc": row.get("returncode"),
+                        "lines": row.get("lines"), "seconds": row.get("seconds"),
+                        "ts": row.get("ts", 0)})
+        out.sort(key=lambda row: row.get("ts") or 0)     # oldest first, never interleaved
+        return out
+
+    def _state(self, since: int, eng_slug: str | None, owner: str | None = None) -> dict:
+        eng = _selected_eng(self.base, eng_slug, owner=owner)
+        statuses = eng.meta.get("phases", {}) if eng else {}
+        gov = Governor.auto(self.profile, self.jobs)
+        snapshot = MANAGER.snapshot(since)
+        if not snapshot["events"] and eng and since == 0:
+            # Replay the on-disk log only for a fresh page; the client also
+            # de-duplicates, so a repeated poll cannot duplicate the feed.
+            snapshot["events"] = self._history(eng)
+        return {
+            "host": {"os": os.uname().sysname + " " + os.uname().release,
+                     "cores": os.cpu_count()},
+            "gov": gov.describe(),
+            "load": current_load(),
+            "engagements": [row for row in Engagement.list_all(self.base)
+                            if owner is None or (row.get("owner") or "local") == owner.lower()],
+            "selected": eng.name if eng else None,
+            "domain": eng.domain if eng else None,
+            "phases": [phases_mod.meta(n) for n in sorted(phases_mod.PHASES)],
+            "statuses": statuses,
+            "counts": eng.counts() if eng else {},
+            "manager": snapshot,
+            "running": _running_info(snapshot),
+        }
+
+
+def _running_info(snapshot: dict) -> dict:
+    """What is executing right now, for the Workflow cards.
+
+    A single-tool run says so directly (``current.tool``). A phase run is a sequence
+    of tools, so the most recent ``start`` event names the one holding the slot — that
+    is what lets a card show "running" without polling a second endpoint.
+    """
+    current = snapshot.get("current") or {}
+    if current.get("tool"):
+        return {"key": current["tool"], "kind": current.get("kind", "attack"),
+                "name": current.get("name") or current["tool"], "busy": True}
+    if snapshot.get("busy"):
+        for event in reversed(snapshot.get("events") or []):
+            if event.get("kind") == "start" and event.get("label"):
+                return {"key": "", "kind": "phase", "name": event["label"], "busy": True}
+    return {"key": "", "kind": "", "name": "", "busy": False}
+
+
+def _open_dashboard(url: str) -> None:
+    """Open the dashboard in a browser, falling back across the desktop launchers.
+
+    ``webbrowser.open`` returns False and stays quiet when no opener is configured —
+    common on minimal Arch installs without xdg-utils — so try the usual launchers and
+    fall back to printing the URL.
+    """
+    try:
+        if webbrowser.open(url):
+            return
+    except Exception:  # noqa: BLE001 - webbrowser raises a zoo of errors
+        pass
+    for argv in (["xdg-open", url], ["gio", "open", url],
+                 ["sensible-browser", url], ["x-www-browser", url]):
+        if not shutil.which(argv[0]):
+            continue
+        try:
+            done = subprocess.run(argv, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=10)
+            if done.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            continue
+    print(f"no browser launcher found — open this URL yourself: {url}")
+    print("  (install xdg-utils on Arch/Debian, or copy the address into your browser)")
+
+
+def serve(host: str = "127.0.0.1", port: int = 8787, base: Path | None = None,
+          open_browser: bool = False, profile: str = "auto", jobs: int | None = None,
+          token: str | None = None) -> int:
+    """Start the dashboard.
+
+    Accounts are required: the first one is created from /register and becomes
+    admin. ``token`` is an optional API credential for automation (it bypasses
+    login for /api/* calls) — handy for scripts, not for humans.
+    """
+    base = (base or Path.cwd()).resolve()
+    loopback = host in ("127.0.0.1", "localhost", "::1")
+    auth = Auth()
+
+    Handler.base = base
+    Handler.profile = profile
+    Handler.jobs = jobs
+    Handler.token = token
+    Handler.auth = auth
+
+    try:
+        httpd = ThreadingHTTPServer((host, port), Handler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            print(f"port {port} is already in use — the dashboard may already be running.")
+            print(f"  see what holds it : ss -ltnp | grep :{port}")
+            print(f"  or use another one: reconx serve --port {port + 1}")
+            return 2
+        if exc.errno == errno.EACCES:
+            print(f"permission denied binding {host}:{port} — ports below 1024 need root.")
+            print("  use reconx serve --port 8787 and put a TLS proxy in front.")
+            return 2
+        raise
+    url = f"http://{host}:{port}/"
+    print(f"reconx dashboard → {url}")
+    print(f"engagements      → {base}")
+    print(f"accounts         → {auth.user_count} registered"
+          + ("  (first run: register the admin account)" if not auth.user_count else ""))
+    gov = engine.governor_preview(profile, jobs)
+    print(f"governor         → {gov['profile']} (jobs {gov['jobs']}, "
+          f"rss/child {gov['max_rss_mb']}MB)")
+    if token:
+        print("api token        → set (x-reconx-token bypasses login for /api/*)")
+    if not loopback:
+        print("note             → bound off-loopback: put it behind a TLS proxy")
+    print("ctrl-c to stop")
+    if open_browser:
+        # Deferred so the server is accepting before the tab connects.
+        threading.Timer(0.8, lambda: _open_dashboard(f"http://{'127.0.0.1' if loopback else host}:{port}/")).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        httpd.server_close()
+    return 0

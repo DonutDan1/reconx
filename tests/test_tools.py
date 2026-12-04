@@ -1,0 +1,377 @@
+"""Single recon tools, run outside their phase.
+
+The Workflow tab shows a Run button per tool, so a tool must be invocable on its own:
+same binary, same inputs, same canonical artifact as the phase — but without running
+the other tools of that phase. These tests pin the properties that make that safe:
+
+* every recipe names a registry tool, and every placeholder is one the runner fills;
+* inputs are read from artifacts and filtered by scope, never from a browser field;
+* a tool that is not installed is refused by name instead of failing mid-run;
+* results merge additively into the phase artifact (a quiet tool cannot shrink it);
+* the API refuses unknown tools / kinds and out-of-scope targets before starting.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from reconx import phases as phases_mod, registry, settings as settings_mod, toollib
+from reconx.governor import Governor
+from reconx.runner import Runner, write_lines
+from reconx.scope import OutOfScope
+from reconx.state import Engagement
+
+PLACEHOLDERS = {"{domain}", "{input}", "{out}", "{cap}", "{payload}", "{wordlist}",
+                "{resolvers}"}
+
+
+def make_engagement(tmp: Path) -> Engagement:
+    base = tmp / "engagements"
+    base.mkdir(parents=True, exist_ok=True)
+    return Engagement.create("example.com", base, "eng", owner="local")
+
+
+def make_ctx(eng, *, dry_run=True):
+    gov = Governor.auto("light", 1)
+    runner = Runner(gov, eng.logs, eng.artifacts, dry_run=dry_run)
+    return phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=False, active=True,
+                          inject=False, opts={})
+
+
+class TestReconRecipes(unittest.TestCase):
+    def test_every_recipe_points_at_a_registry_tool(self):
+        for key in toollib.TOOLS:
+            with self.subTest(tool=key):
+                self.assertIsNotNone(registry.get(key), f"{key} is not in the registry")
+
+    def test_only_known_placeholders_are_used(self):
+        import re
+        for key, tool in toollib.TOOLS.items():
+            for part in tool.argv:
+                found = set(re.findall(r"\{[a-z]+\}", part))
+                with self.subTest(tool=key, part=part):
+                    self.assertTrue(found <= PLACEHOLDERS, f"unknown placeholder in {found}")
+
+    def test_argv_starts_with_the_registry_binary(self):
+        for key, tool in toollib.TOOLS.items():
+            with self.subTest(tool=key):
+                self.assertEqual(tool.argv[0], tool.binary)
+
+    def test_sources_are_known_and_targets_are_artifacts(self):
+        allowed = {"domain", "subs", "alive", "urls", "params", "js", "none"}
+        for key, tool in toollib.TOOLS.items():
+            with self.subTest(tool=key):
+                self.assertIn(tool.source, allowed)
+                self.assertTrue(tool.target.endswith(".txt") or tool.target.endswith(".jsonl"))
+
+    def test_unknown_tool_is_a_keyerror(self):
+        tmp = Path(tempfile.mkdtemp())
+        eng = make_engagement(tmp)
+        with self.assertRaises(KeyError):
+            toollib.run(make_ctx(eng), "not-a-tool")
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_uninstalled_tool_is_refused_by_name(self):
+        tmp = Path(tempfile.mkdtemp())
+        eng = make_engagement(tmp)
+        class _Missing:
+            bins = ("subfinder",)
+            available = False
+
+        original = toollib.registry.get
+        toollib.registry.get = lambda key: _Missing()
+        try:
+            with self.assertRaises(RuntimeError):
+                toollib.run(make_ctx(eng), "subfinder")
+        finally:
+            toollib.registry.get = original
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestReconInputs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.eng = make_engagement(self.tmp)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_inputs_come_from_the_artifact_and_are_scope_filtered(self):
+        write_lines(self.eng.artifact("alive.txt"),
+                    ["https://example.com/a", "https://evil.test/b"])
+        ctx = make_ctx(self.eng)
+        inputs = toollib._inputs(ctx, toollib.TOOLS["feroxbuster"], None)
+        self.assertEqual(inputs, ["https://example.com/a"])
+
+    def test_domain_tools_get_the_engagement_domain(self):
+        ctx = make_ctx(self.eng)
+        self.assertEqual(toollib._inputs(ctx, toollib.TOOLS["subfinder"], None), ["example.com"])
+
+    def test_target_must_be_in_scope(self):
+        ctx = make_ctx(self.eng)
+        with self.assertRaises(OutOfScope):
+            toollib._inputs(ctx, toollib.TOOLS["httpx"], "https://evil.test/")
+
+    def test_cap_is_honoured(self):
+        write_lines(self.eng.artifact("urls_all.txt"),
+                    [f"https://example.com/p{i}" for i in range(60)])
+        ctx = make_ctx(self.eng)
+        tool = toollib.TOOLS["arjun"]
+        self.assertTrue(tool.cap < 60)
+        self.assertEqual(len(toollib._inputs(ctx, tool, None)), tool.cap)
+
+    def test_missing_source_explains_which_phase_to_run_first(self):
+        ctx = make_ctx(self.eng)
+        result = toollib.run(ctx, "arjun")
+        self.assertEqual(result["count"], 0)
+        self.assertTrue(any("phase 7" in note for note in result["notes"]))
+
+
+class TestRunningInfo(unittest.TestCase):
+    """The Workflow cards highlight whatever is executing right now."""
+
+    def test_single_tool_run_reports_its_key(self):
+        from reconx.dashboard import _running_info
+        info = _running_info({"busy": True,
+                              "current": {"kind": "recon", "tool": "httpx", "name": "httpx"}})
+        self.assertEqual((info["key"], info["kind"], info["name"]), ("httpx", "recon", "httpx"))
+
+    def test_phase_run_reports_the_tool_from_the_last_start_event(self):
+        from reconx.dashboard import _running_info
+        info = _running_info({"busy": True, "current": {"phases": [7]},
+                              "events": [{"kind": "start", "label": "katana"},
+                                         {"kind": "done", "label": "katana"},
+                                         {"kind": "start", "label": "gau"}]})
+        self.assertEqual(info["name"], "gau")
+        self.assertEqual(info["kind"], "phase")
+
+    def test_idle_reports_nothing(self):
+        from reconx.dashboard import _running_info
+        self.assertEqual(_running_info({"busy": False, "events": []})["busy"], False)
+
+
+class TestToolAPI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from http.server import ThreadingHTTPServer
+
+        from reconx import dashboard
+        from reconx.auth import Auth
+
+        cls.home = Path(tempfile.mkdtemp())
+        os.environ["RECONX_HOME"] = str(cls.home)
+        settings_mod.reload()
+        cls.base = cls.home / "engagements"
+        cls.base.mkdir(parents=True)
+        dashboard.Handler.base = cls.base
+        dashboard.Handler.token = None
+        dashboard.Handler.auth = Auth()
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.cookie = ""
+        cls.csrf = ""
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _req(self, path, method="GET", body=None, csrf=None):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("content-type", "application/json")
+        if TestToolAPI.cookie:
+            req.add_header("cookie", TestToolAPI.cookie)
+        if csrf:
+            req.add_header("x-reconx-csrf", csrf)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                for header, value in resp.getheaders():
+                    if header.lower() == "set-cookie" and "reconx_session=" in value:
+                        TestToolAPI.cookie = value.split(";")[0]
+                payload = json.loads(resp.read() or b"{}")
+                if payload.get("csrf"):
+                    TestToolAPI.csrf = payload["csrf"]
+                return resp.status, payload
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                return exc.code, json.loads(raw or b"{}")
+            except json.JSONDecodeError:
+                return exc.code, {"raw": raw[:200].decode("utf-8", "replace")}
+
+    def test_01_setup(self):
+        status, body = self._req("/api/register", "POST",
+                                 {"username": "admin", "password": "correct horse battery"})
+        self.assertEqual(status, 200, body)
+        TestToolAPI.csrf = body["csrf"]
+        status, body = self._req("/api/engagement", "POST", {"domain": "example.com"},
+                                 csrf=self.csrf)
+        self.assertEqual(status, 200, body)
+
+    def test_02_unknown_recon_tool_is_refused(self):
+        status, body = self._req("/api/tool/run", "POST",
+                                 {"kind": "recon", "tool": "nope"}, csrf=self.csrf)
+        self.assertEqual(status, 409, body)
+
+    def test_03_unknown_kind_is_refused(self):
+        status, body = self._req("/api/tool/run", "POST",
+                                 {"kind": "weird", "tool": "httpx"}, csrf=self.csrf)
+        self.assertEqual(status, 409, body)
+
+    def test_04_out_of_scope_target_never_starts(self):
+        status, body = self._req("/api/tool/run", "POST",
+                                 {"kind": "recon", "tool": "httpx",
+                                  "target": "https://evil.test/"}, csrf=self.csrf)
+        self.assertEqual(status, 400, body)
+
+    def test_05_csrf_required_for_session(self):
+        status, body = self._req("/api/tool/run", "POST",
+                                 {"kind": "recon", "tool": "httpx"})
+        self.assertEqual(status, 403, body)
+
+    def test_06_workflow_marks_which_tools_can_run_alone(self):
+        status, body = self._req("/api/workflow")
+        self.assertEqual(status, 200, body)
+        rows = {t["key"]: t for r in body["rounds"] for t in r["tools"]}
+        self.assertIn("httpx", rows)
+        self.assertEqual(rows["httpx"]["kind"], "recon")
+        self.assertIn("runnable", rows["httpx"])
+        attack = {t["key"]: t for s in body["attack"] for t in s["tools"]}
+        self.assertEqual(attack["dalfox"]["kind"], "attack")
+
+
+
+class TestUpdatePlan(unittest.TestCase):
+    """Updating is not installing: each manager needs its own upgrade command.
+
+    A wrong command here either no-ops (leaving tools years old) or destroys an install,
+    so the shape per manager is pinned.
+    """
+
+    def _plan(self, keys):
+        from reconx import registry
+
+        return {row["tool"]: row for row in registry.plan_update(keys=keys)}
+
+    def test_go_tool_upgrades_with_go_install_latest(self):
+        row = self._plan(["subfinder"])["subfinder"]
+        self.assertEqual(row["manager"], "go")
+        self.assertEqual(row["argv"][:2], ["go", "install"])
+        self.assertTrue(row["argv"][-1].endswith("@latest"))
+
+    def test_pipx_tool_upgrades_not_reinstalls(self):
+        from reconx import registry
+
+        keys = [tool.key for tool in registry.TOOLS if "pipx" in tool.install and tool.available]
+        if not keys:
+            self.skipTest("no pipx-managed tool installed here")
+        row = self._plan([keys[0]])[keys[0]]
+        self.assertEqual(row["manager"], "pipx")
+        self.assertEqual(row["argv"][:2], ["pipx", "upgrade"])
+
+    def test_cargo_tool_forces_install(self):
+        from reconx import registry
+
+        keys = [tool.key for tool in registry.TOOLS if "cargo" in tool.install and tool.available]
+        if not keys:
+            self.skipTest("no cargo-managed tool installed here")
+        row = self._plan([keys[0]])[keys[0]]
+        self.assertIn("--force", row["argv"])
+
+    def test_git_tool_pulls_before_rebuilding(self):
+        from reconx import registry
+
+        keys = [t.key for t in registry.TOOLS
+                if "git" in t.install and t.available and Path(t.install["git"][-1]).is_dir()]
+        if not keys:
+            self.skipTest("no git-managed tool installed here")
+        row = self._plan([keys[0]])[keys[0]]
+        self.assertEqual(row["argv"][:3], ["git", "-C", row["argv"][2]])
+        self.assertIn("pull", row["argv"])
+
+    def test_missing_tool_is_not_in_the_update_plan(self):
+        from reconx import registry
+
+        missing = next((t.key for t in registry.TOOLS if not t.available), None)
+        if missing is None:
+            self.skipTest("every tool is installed here")
+        self.assertNotIn(missing, self._plan([missing]))
+
+    def test_distro_managed_tool_is_left_to_the_package_manager(self):
+        from reconx import registry
+
+        rows = registry.plan_update()
+        for row in rows:
+            self.assertNotIn("pacman", row["argv"])
+            self.assertNotIn("apt-get", row["argv"])
+
+    def test_framework_root_detection(self):
+        from reconx import registry
+
+        root = registry.framework_root()
+        self.assertTrue(root is None or (root / ".git").exists())
+
+
+
+class TestRoundInstallPlan(unittest.TestCase):
+    """Installing "what round N needs" must map rounds -> registry tools exactly."""
+
+    def test_round_keys_exclude_tools_without_a_recipe(self):
+        from reconx import registry
+
+        keys = registry.keys_for_rounds([1])
+        self.assertIn("subfinder", keys)
+        self.assertNotIn("crt.sh", keys, "crt.sh is curl, not an installable tool")
+
+    def test_round_plan_only_lists_missing_tools(self):
+        from reconx import registry
+
+        present = [t for t in registry.TOOLS if t.available]
+        if not present:
+            self.skipTest("no tools installed here")
+        key = present[0].key
+        plan = registry.plan_install_rounds([r for r in range(1, 12)])
+        self.assertNotIn(key, [e["tool"] for e in plan])
+
+    def test_round_range_parsing(self):
+        from reconx import dashboard
+
+        self.assertEqual(dashboard._parse_rounds("1-3,5"), [1, 2, 3, 5])
+        self.assertEqual(dashboard._parse_rounds(["2", "9"]), [2, 9])
+        self.assertEqual(dashboard._parse_rounds("0,99,x"), [], "out-of-range rounds are dropped")
+
+    def test_groups_cover_rounds_and_attack(self):
+        from reconx import dashboard
+
+        groups = dashboard._install_groups("all", [])
+        kinds = {g["kind"] for g in groups}
+        self.assertIn("round", kinds)
+        self.assertIn("attack", kinds)
+        self.assertEqual(len([g for g in groups if g["kind"] == "round"]), 11)
+
+    def test_single_round_group(self):
+        from reconx import dashboard
+
+        groups = dashboard._install_groups("round", [3])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["round"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

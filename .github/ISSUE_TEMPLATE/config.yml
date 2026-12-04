@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security issue in reconx
+    url: https://github.com/donuthana/reconx/security/advisories/new
+    about: Report privately — do not open a public issue for a vulnerability in reconx.
+  - name: Questions and show-and-tell
+    url: https://github.com/donuthana/reconx/discussions
+    about: Setup help, workflow questions, ideas that are not a bug yet.
