@@ -364,5 +364,40 @@ class TestPhaseOrdering(unittest.TestCase):
         self.assertEqual(rounds, list(range(1, len(rounds) + 1)))
 
 
+
+class TestStickyHeader(unittest.TestCase):
+    """The nav must stay reachable while scrolling a 14-phase workflow.
+
+    Regression: `html,body{height:100%}` pinned the body to the viewport, so the sticky
+    header had no room to travel and scrolled away with the content.
+    """
+
+    def test_body_is_not_pinned_to_the_viewport(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("html,body{min-height:100%}", page)
+        self.assertNotIn("html,body{height:100%}", page)
+
+    def test_header_is_sticky_and_above_content(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("header{position:sticky;top:0;z-index:30;", page)
+
+    def test_scope_bar_sticks_under_the_header(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn(".wf-target{position:sticky;top:var(--hh,60px)", page)
+        self.assertIn("syncHeaderHeight", page, "the offset must follow the wrapped header")
+
+    def test_header_height_is_resynced_on_resize(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("addEventListener('resize', syncHeaderHeight)", page)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -683,6 +683,33 @@ and every run button runs exactly the phase behind that round.
 Counters are read from the engagement's artifacts on each load, never cached in the
 browser, so "0" always means "no artifact on disk".
 
+## Notes: the Markdown notebook
+
+The dashboard is a research workspace, not just a launcher: every project has a
+**Notes** tab for the thinking that never fits in an artifact file — hypotheses,
+payload notes, triage decisions, report drafts.
+
+- **Markdown, rendered live.** Editor on the left, preview on the right. Headings,
+  lists, task lists, code fences, quotes, links, bold/italic/strike, images.
+- **Templates** for the things you actually write: `recon`, `hypothesis`, `finding`,
+  `report`, or `blank`.
+- **Notes sit next to the project as plain `.md` files** with a small front matter
+  block (`title`, `tags`, `phase`, `created`, `updated`) — greppable with ripgrep,
+  readable in Obsidian, diffable in git, exportable from the toolbar (⭳).
+- **Linked to the hunt.** Every Overview phase card has a **Note** button that opens
+  a note already titled and tagged with that phase (`phase-5`), so the run and the
+  reasoning stay together.
+- **Autosave** after 0.9 s idle, `Ctrl/⌘+S` to save immediately, word/char count,
+  filter box, delete.
+- Notes are per engagement and per account: `_selected_eng` refuses a project the
+  signed-in user does not own, and note ids are validated against `^[a-z0-9][a-z0-9_-]{0,63}$`
+  so `../` can never leave the `notes/` directory.
+
+The renderer is a strict, dependency-free subset: everything is HTML-escaped first
+and then re-marked up, and only `http(s)`, `mailto` and relative links become
+clickable — a `javascript:` URL is rendered as plain text with the `md-blocked`
+style instead of a link.
+
 ## Tips & tricks, and the AI explainer
 
 Two layers, both designed for the moment after a phase finishes and you have a

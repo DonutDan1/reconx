@@ -3,6 +3,36 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.24.0]
+
+### Added
+- **Notes — a Markdown notebook per project.** New tab with a note list (filter, phase
+  chip, preview, timestamp), a Markdown editor and a live preview side by side, autosave
+  after 0.9 s idle, `Ctrl/⌘+S`, word/char count, delete and `.md` export.
+- Templates: `recon`, `hypothesis`, `finding`, `report`, `blank` — the shapes you write
+  while hunting.
+- Every Overview phase card has a **Note** button that creates a note titled and tagged
+  for that phase, so reasoning stays attached to the run it came from.
+- Notes are plain `.md` files with a front matter block (`title`, `tags`, `phase`,
+  `created`, `updated`) next to the project: greppable, diffable, Obsidian-compatible.
+- A strict, dependency-free Markdown renderer: escape first, then markup; only
+  `http(s)`/`mailto`/relative links become clickable, `javascript:` links render as text.
+- API: `GET /api/notes`, `GET /api/notes/get`, `GET /api/notes/export`,
+  `POST /api/notes/save`, `POST /api/notes/delete`, `POST /api/notes/preview` — all
+  owner-scoped, the three POST routes CSRF-protected, note ids validated so a request
+  cannot escape the `notes/` directory.
+
+## [0.23.1]
+
+### Fixed
+- **The top navigation scrolled away.** `html,body{height:100%}` pinned the body to the
+  viewport height, so the sticky header had nowhere to travel and left the screen with the
+  content. The body now grows (`min-height:100%`) and the header stays at `top:0` for the
+  whole scroll.
+- The Workflow scope-target bar (target name, scope state, Install all missing) sticks
+  directly under the header at `top:var(--hh)`, where `--hh` follows the real header height
+  — the header wraps to two rows under ~1100px, so a hard-coded 60px would have overlapped.
+
 ## [0.23.0]
 
 ### Added

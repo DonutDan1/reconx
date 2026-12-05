@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from . import __version__, engine, phases as phases_mod, report as report_mod, registry
 from . import explain as explain_mod
+from . import notes as notes_mod
 from . import workflow as workflow_mod
 from . import ingest as ingest_mod
 from . import extension as extension_mod
@@ -361,7 +362,7 @@ PAGE = r"""<!doctype html>
   --r:10px;
 }
 *{box-sizing:border-box}
-html,body{height:100%}
+html,body{min-height:100%}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 var(--sans);
   -webkit-font-smoothing:antialiased}
 a{color:var(--blue);text-decoration:none}
@@ -370,7 +371,7 @@ a{color:var(--blue);text-decoration:none}
 ::-webkit-scrollbar-track{background:transparent}
 
 /* ---------- header ---------- */
-header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:18px;
+header{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:18px;
   padding:0 20px;height:60px;background:rgba(11,14,19,.92);backdrop-filter:blur(8px);
   border-bottom:1px solid var(--line)}
 .brand{display:flex;align-items:baseline;gap:2px;font:600 17px/1 var(--sans);letter-spacing:-.2px}
@@ -635,7 +636,10 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
 
 /* ---------- workflow: rounds, decision points, attack tools ---------- */
 .wf{display:flex;flex-direction:column;gap:16px}
-.wf-target{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface);
+.wf-target{position:sticky;top:var(--hh,60px);z-index:20;
+  background:rgba(11,14,19,.94);backdrop-filter:blur(8px);
+  margin:0 -4px 4px;padding-left:10px;padding-right:10px;border-radius:10px;
+display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface);
   border:1px solid var(--line2);border-radius:var(--r);padding:16px 18px}
 .wf-target .lbl{font:500 10.5px/1 var(--mono);letter-spacing:1.2px;text-transform:uppercase;color:var(--faint)}
 .wf-target .dn{font:600 19px/1.25 var(--sans);color:var(--text)}
@@ -664,6 +668,66 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
 .wf-dot.off{background:var(--faint)}
 .wf-tool.live{border-color:#1c4a3a;box-shadow:0 0 0 1px #1c4a3a inset}
 .wf-tool.flat{min-height:0;gap:4px}
+
+/* ---------- notes ---------- */
+.notes-wrap{display:grid;grid-template-columns:272px 1fr;gap:16px;align-items:start}
+.notes-list{background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  overflow:hidden;position:sticky;top:calc(var(--hh,60px) + 12px)}
+.notes-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line)}
+.notes-head h2{margin:0;font:600 13px var(--sans);flex:1}
+.notes-filter{padding:8px 10px;border-bottom:1px solid var(--line)}
+.notes-filter input{width:100%;background:#0d1218;border:1px solid var(--line);border-radius:7px;
+  color:var(--text);font:12px var(--mono);padding:6px 8px}
+.note-items{max-height:calc(100vh - 220px);overflow:auto}
+.note-item{padding:10px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+.note-item:hover{background:#121821}
+.note-item.on{background:#151d27;box-shadow:inset 2px 0 0 var(--accent)}
+.note-item .t{font:600 12.5px var(--sans);color:var(--text);display:flex;gap:6px;align-items:center}
+.note-item .p{font:11px/1.45 var(--mono);color:var(--faint);margin-top:4px;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.note-item .d{font:10px var(--mono);color:var(--faint);margin-top:5px;opacity:.75}
+.note-item .ph{font:600 9px var(--mono);color:var(--accent);border:1px solid #1c4a3a;
+  border-radius:4px;padding:1px 4px;flex:0 0 auto}
+.notes-main{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.note-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-bottom:10px;
+  border-bottom:1px solid var(--line)}
+.note-title{flex:1;min-width:200px;background:transparent;border:0;color:var(--text);
+  font:600 17px var(--sans);padding:4px 0}
+.note-title:focus{outline:none;border-bottom:1px solid var(--accent)}
+.note-meta{display:flex;align-items:center;gap:10px;font:10.5px var(--mono);color:var(--faint)}
+.note-tags{color:var(--blue)}
+.note-actions{display:flex;gap:5px;flex-wrap:wrap}
+.note-actions select{background:#0d1218;border:1px solid var(--line);color:var(--muted);
+  border-radius:6px;font:11px var(--mono);padding:4px 6px}
+.note-split{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px}
+.note-editor{width:100%;min-height:min(62vh,620px);background:#090c11;border:1px solid var(--line);
+  border-radius:9px;color:var(--text);font:12.5px/1.6 var(--mono);padding:12px 14px;resize:vertical}
+.note-editor:focus{outline:none;border-color:var(--accent)}
+.note-preview{min-height:min(62vh,620px);max-height:min(62vh,620px);overflow:auto;
+  border:1px solid var(--line);border-radius:9px;padding:12px 16px;background:#0b0f14}
+.note-foot{display:flex;justify-content:space-between;gap:10px;margin-top:8px;
+  font:10.5px var(--mono);color:var(--faint)}
+.md h1,.md h2,.md h3,.md h4{margin:14px 0 8px;line-height:1.25}
+.md h1{font-size:20px}.md h2{font-size:16px}.md h3{font-size:14px}
+.md p{margin:8px 0;line-height:1.6}
+.md ul,.md ol{margin:8px 0 8px 20px;padding:0}
+.md li{margin:3px 0}
+.md li input{margin:0}
+.md ul.md-tasks{list-style:none;margin-left:2px}
+.md ul.md-tasks li{display:flex;gap:7px;align-items:flex-start}
+.md code{background:#141b24;border:1px solid var(--line);border-radius:4px;
+  padding:1px 4px;font:11.5px var(--mono)}
+.md pre{background:#090c11;border:1px solid var(--line);border-radius:8px;padding:10px 12px;
+  overflow:auto;margin:10px 0}
+.md pre code{border:0;background:transparent;padding:0;font-size:11.5px;line-height:1.5}
+.md blockquote{margin:10px 0;padding:6px 12px;border-left:2px solid var(--accent);
+  color:var(--muted);background:#0d1218}
+.md hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+.md a{color:var(--blue)}
+.md .md-blocked{color:var(--danger);text-decoration:underline dotted}
+.md img{max-width:100%;border-radius:6px}
+@media (max-width:1000px){.notes-wrap{grid-template-columns:1fr}
+  .note-split{grid-template-columns:1fr}.notes-list{position:static}}
 .wf-tool .nm{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .tstate{font:600 9.5px/1 var(--mono);letter-spacing:.5px;text-transform:uppercase;
   padding:3px 6px;border-radius:5px;border:1px solid var(--line2);color:var(--faint)}
@@ -726,6 +790,7 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
     <button id="tab-capture" data-view="capture">Capture</button>
     <button id="tab-projects" data-view="projects">Projects</button>
     <button id="tab-home" data-view="home">Overview</button>
+    <button id="tab-notes" data-view="notes">Notes</button>
     <button id="tab-artifacts" data-view="artifacts">Artifacts</button>
     <button id="tab-tips" data-view="tips">Tips</button>
     <button id="tab-explain" data-view="explain">Explain</button>
@@ -817,6 +882,54 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
   </section>
 
   <!-- ============ ARTIFACTS ============ -->
+  <section class="view" id="view-notes">
+    <div class="notes-wrap">
+      <aside class="notes-list">
+        <div class="notes-head">
+          <h2>Notes</h2>
+          <button id="noteNew" class="btn ghost sm" title="New note">+ New</button>
+        </div>
+        <div class="notes-filter">
+          <input id="noteSearch" placeholder="filter notes…" autocomplete="off">
+        </div>
+        <div id="noteList" class="note-items"></div>
+      </aside>
+      <div class="notes-main">
+        <div class="note-toolbar">
+          <input id="noteTitle" class="note-title" placeholder="Untitled note" autocomplete="off">
+          <div class="note-meta">
+            <span id="noteTags" class="note-tags"></span>
+            <span id="noteSaved" class="note-saved">—</span>
+          </div>
+          <div class="note-actions">
+            <select id="noteTemplate" title="Insert template">
+              <option value="">template…</option>
+            </select>
+            <button class="btn ghost sm" data-md="bold" title="Bold">B</button>
+            <button class="btn ghost sm" data-md="italic" title="Italic"><i>I</i></button>
+            <button class="btn ghost sm" data-md="code" title="Inline code">&lt;/&gt;</button>
+            <button class="btn ghost sm" data-md="h2" title="Heading">H</button>
+            <button class="btn ghost sm" data-md="list" title="Bullet list">•</button>
+            <button class="btn ghost sm" data-md="task" title="Task">☐</button>
+            <button class="btn ghost sm" data-md="link" title="Link">↗</button>
+            <button class="btn ghost sm" data-md="codeblock" title="Code block">▤</button>
+            <button id="noteExport" class="btn ghost sm" title="Download .md">⭳</button>
+            <button id="noteDelete" class="btn danger sm" title="Delete note">✕</button>
+          </div>
+        </div>
+        <div class="note-split">
+          <textarea id="noteBody" class="note-editor" spellcheck="true"
+            placeholder="# Start writing&#10;&#10;Markdown works here — headings, lists, tasks, code fences, links."></textarea>
+          <div id="notePreview" class="note-preview md"></div>
+        </div>
+        <div class="note-foot">
+          <span id="noteCount">0 words</span>
+          <span id="noteHint">autosaves · ⌘/Ctrl+S saves now</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section class="view" id="view-artifacts">
     <div class="split" style="grid-template-columns:380px 1fr">
       <div class="panel">
@@ -1096,7 +1209,7 @@ function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('on');
 /* ---------------- view switching ---------------- */
 function showView(v){
   state.view=v;
-  ['workflow','capture','projects','home','artifacts','tips','explain','settings'].forEach(x=>{
+  ['workflow','capture','notes','projects','home','artifacts','tips','explain','settings'].forEach(x=>{
     $('#view-'+x).classList.toggle('on',x===v);
     $('#tab-'+x).classList.toggle('on',x===v);
   });
@@ -1108,9 +1221,11 @@ function showView(v){
   if(v==='settings'){ loadSettings(); loadKeys(); loadExtension(); loadWordlists(); }
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
+  if(v==='notes') notesLoad();
   history.replaceState(null,'','#'+(v==='home'?'overview':v));
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>showView(b.dataset.view));
+if(document.getElementById('noteBody')) noteToolbarInit();
 
 /* ---------------- workflow (rounds) ---------------- */
 function wfEsc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
@@ -1126,6 +1241,15 @@ async function loadWorkflow(){
     root.innerHTML='<div class="empty">'+wfEsc(String(e.message||e))+'</div>';
   }
 }
+// The header wraps on narrow screens, so the sticky sub-bar needs its live height.
+function syncHeaderHeight(){
+  const h=document.querySelector('header');
+  if(h) document.documentElement.style.setProperty('--hh', h.offsetHeight+'px');
+}
+addEventListener('resize', syncHeaderHeight);
+if(document.readyState!=='loading') syncHeaderHeight();
+else addEventListener('DOMContentLoaded', syncHeaderHeight);
+
 function wfIsRunning(key){
   const r=state.running||{};
   if(!r.busy) return false;
@@ -1316,6 +1440,177 @@ function toolStatesRow(st){
     +'</div>';
 }
 
+// ------------------------------------------------------------------ notes
+const notesState={list:[],current:null,dirty:false,timer:null,savedAt:''};
+const TEMPLATE_SEED={};
+// From an Overview card straight into a note that already knows its phase.
+async function noteForPhase(n){
+  if(!state.eng) return toast('select an engagement first','err');
+  const p=phasesCache.find(x=>x.id===n)||{};
+  const title='Phase '+n+(p.name?' — '+p.name:'');
+  const body='# '+title+'\n\n## Observations\n\n- \n\n## Follow-ups\n\n- [ ] \n';
+  const r=await api('/api/notes/save',{method:'POST',body:JSON.stringify({
+    eng:state.eng,title:title,body:body,phase:String(n),tags:['phase-'+n]})});
+  if(!r||!r.ok) return toast((r&&r.message)||'could not create note','err');
+  toast('note created for phase '+n,'ok');
+  showView('notes');
+  await notesLoad(r.note.id);
+}
+function noteEsc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function noteStamp(iso){
+  if(!iso) return '—';
+  const d=new Date(iso);
+  if(isNaN(d)) return iso;
+  const today=new Date();
+  const same=d.toDateString()===today.toDateString();
+  return same?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):d.toLocaleDateString();
+}
+async function notesLoad(select){
+  if(!state.eng){document.getElementById('noteList').innerHTML='<div class="note-item"><div class="p">no engagement selected</div></div>';return;}
+  const r=await api('/api/notes?eng='+encodeURIComponent(state.eng));
+  if(!r||!r.ok){document.getElementById('noteList').innerHTML='<div class="note-item"><div class="p">'+(r&&r.message?noteEsc(r.message):'notes unavailable')+'</div></div>';return;}
+  notesState.list=r.notes||[];
+  const sel=document.getElementById('noteTemplate');
+  const templates=r.templates||{};
+  Object.keys(templates).forEach(name=>{TEMPLATE_SEED[name]=templates[name];});
+  if(sel.options.length<=1){
+    Object.keys(templates).forEach(name=>{const o=document.createElement('option');o.value=name;o.textContent=name;sel.appendChild(o);});
+  }
+  notesRenderList();
+  const wanted=select||notesState.current&&notesState.current.id;
+  if(wanted && notesState.list.some(n=>n.id===wanted)) noteOpen(wanted);
+  else if(notesState.list.length) noteOpen(notesState.list[0].id,true);
+  else noteBlank();
+}
+function notesRenderList(){
+  const q=(document.getElementById('noteSearch').value||'').toLowerCase();
+  const rows=notesState.list.filter(n=>!q||(n.title+' '+n.preview+' '+(n.tags||[]).join(' ')).toLowerCase().includes(q));
+  const box=document.getElementById('noteList');
+  if(!rows.length){box.innerHTML='<div class="note-item"><div class="p">'+(q?'no note matches “'+noteEsc(q)+'”':'no notes yet — press + New')+'</div></div>';return;}
+  box.innerHTML=rows.map(n=>'<div class="note-item'+(notesState.current&&notesState.current.id===n.id?' on':'')+'" data-note="'+noteEsc(n.id)+'">'
+    +'<div class="t">'+(n.phase?'<span class="ph">P'+noteEsc(n.phase)+'</span>':'')+noteEsc(n.title||n.id)+'</div>'
+    +'<div class="p">'+noteEsc(n.preview||'empty')+'</div>'
+    +'<div class="d">'+noteStamp(n.updated)+' · '+Math.max(1,Math.round((n.bytes||0)/1024))+' KB</div></div>').join('');
+  box.querySelectorAll('[data-note]').forEach(el=>el.onclick=()=>noteOpen(el.dataset.note));
+}
+async function noteOpen(id,quiet){
+  if(notesState.dirty && !quiet && !confirm('Discard unsaved changes?')) return;
+  const r=await api('/api/notes/get?eng='+encodeURIComponent(state.eng)+'&id='+encodeURIComponent(id));
+  if(!r||!r.ok) return toast(r&&r.message||'could not open note','err');
+  notesState.current=r.note; notesState.dirty=false;
+  document.getElementById('noteTitle').value=r.note.title||'';
+  document.getElementById('noteBody').value=r.note.body||'';
+  document.getElementById('noteTags').textContent=(r.note.tags||[]).join(' · ');
+  document.getElementById('noteSaved').textContent='saved '+noteStamp(r.note.updated);
+  notesRenderList(); notePreview(); noteCount();
+}
+function noteBlank(){
+  notesState.current={id:null,title:'',body:'',tags:[]}; notesState.dirty=false;
+  document.getElementById('noteTitle').value='';
+  document.getElementById('noteBody').value='';
+  document.getElementById('noteTags').textContent='';
+  document.getElementById('noteSaved').textContent='new note — starts saving when you type';
+  notePreview(); noteCount(); notesRenderList();
+}
+let previewTimer=null;
+function notePreview(){
+  clearTimeout(previewTimer);
+  previewTimer=setTimeout(async()=>{
+    const body=document.getElementById('noteBody').value;
+    const r=await api('/api/notes/preview',{method:'POST',body:JSON.stringify({body})});
+    document.getElementById('notePreview').innerHTML=r&&r.ok?r.html:'<p class="md-blocked">preview unavailable</p>';
+  },220);
+}
+function noteCount(){
+  const body=document.getElementById('noteBody').value;
+  const words=body.trim()?body.trim().split(/\s+/).length:0;
+  document.getElementById('noteCount').textContent=words+' word'+(words===1?'':'s')+' · '+body.length+' chars';
+}
+function noteDirty(){
+  notesState.dirty=true;
+  document.getElementById('noteSaved').textContent='unsaved…';
+  clearTimeout(notesState.timer);
+  notesState.timer=setTimeout(noteSave,900);
+}
+async function noteSave(){
+  if(!state.eng) return toast('select an engagement first','err');
+  const title=document.getElementById('noteTitle').value.trim();
+  const body=document.getElementById('noteBody').value;
+  if(!notesState.current) notesState.current={id:null};
+  if(!notesState.current.id && !title && !body.trim()) return;
+  const r=await api('/api/notes/save',{method:'POST',body:JSON.stringify({
+    eng:state.eng,id:notesState.current.id,title,body,
+    tags:notesState.current.tags||[]})});
+  if(!r||!r.ok) return toast((r&&r.message)||'save failed','err');
+  notesState.current=r.note; notesState.dirty=false; notesState.savedAt=r.note.updated;
+  document.getElementById('noteSaved').textContent='saved '+noteStamp(r.note.updated);
+  document.getElementById('noteTags').textContent=(r.note.tags||[]).join(' · ');
+  await notesRefreshList();
+}
+async function notesRefreshList(){
+  const r=await api('/api/notes?eng='+encodeURIComponent(state.eng));
+  if(r&&r.ok){notesState.list=r.notes||[];notesRenderList();}
+}
+function noteInsert(kind){
+  const ta=document.getElementById('noteBody');
+  const s=ta.selectionStart,e=ta.selectionEnd,sel=ta.value.slice(s,e);
+  const wrap=(a,b)=>a+(sel||'text')+b;
+  let out=sel;
+  switch(kind){
+    case 'bold': out=wrap('**','**'); break;
+    case 'italic': out=wrap('*','*'); break;
+    case 'code': out=wrap('`','`'); break;
+    case 'h2': out='\n## '+(sel||'Heading')+'\n'; break;
+    case 'list': out='\n- '+(sel||'item')+'\n'; break;
+    case 'task': out='\n- [ ] '+(sel||'todo')+'\n'; break;
+    case 'link': out='['+(sel||'label')+'](https://)'; break;
+    case 'codeblock': out='\n```\n'+(sel||'')+'\n```\n'; break;
+  }
+  ta.value=ta.value.slice(0,s)+out+ta.value.slice(e);
+  ta.focus(); ta.setSelectionRange(s+out.length,s+out.length);
+  noteDirty(); notePreview(); noteCount();
+}
+function noteToolbarInit(){
+  document.querySelectorAll('[data-md]').forEach(b=>b.onclick=()=>noteInsert(b.dataset.md));
+  const ta=document.getElementById('noteBody');
+  ['input'].forEach(ev=>ta.addEventListener(ev,()=>{noteDirty();notePreview();noteCount();}));
+  document.getElementById('noteTitle').addEventListener('input',noteDirty);
+  document.getElementById('noteSearch').addEventListener('input',notesRenderList);
+  document.getElementById('noteNew').onclick=async()=>{
+    const tpl=document.getElementById('noteTemplate').value;
+    const seed=tpl&&tpl!=='blank'?TEMPLATE_SEED[tpl]:'';
+    notesState.current=null; noteBlank();
+    if(seed){document.getElementById('noteBody').value=seed; noteDirty(); notePreview(); noteCount();}
+    document.getElementById('noteTitle').focus();
+  };
+  document.getElementById('noteTemplate').onchange=e=>{
+    const seed=TEMPLATE_SEED[e.target.value]||'';
+    if(!seed) return;
+    const ta=document.getElementById('noteBody');
+    const cur=ta.value;
+    ta.value=(cur.trim()?'':seed);
+    if(cur.trim() && !confirm('Replace the current text with the '+e.target.value+' template?')) {ta.value=cur; e.target.value=''; return;}
+    ta.value=seed; noteDirty(); notePreview(); noteCount(); e.target.value='';
+  };
+  document.getElementById('noteDelete').onclick=async()=>{
+    if(!notesState.current||!notesState.current.id) return noteBlank();
+    if(!confirm('Delete “'+(notesState.current.title||notesState.current.id)+'”?')) return;
+    const r=await api('/api/notes/delete',{method:'POST',body:JSON.stringify({eng:state.eng,id:notesState.current.id})});
+    if(!r||!r.ok) return toast((r&&r.message)||'delete failed','err');
+    toast('note deleted','ok'); notesState.current=null; await notesLoad();
+  };
+  document.getElementById('noteExport').onclick=()=>{
+    const id=notesState.current&&notesState.current.id;
+    if(!id) return toast('save the note first','err');
+    window.open('/api/notes/export?eng='+encodeURIComponent(state.eng)+'&id='+encodeURIComponent(id),'_blank');
+  };
+  addEventListener('keydown',e=>{
+    if((e.metaKey||e.ctrlKey)&&e.key==='s' && state.view==='notes'){e.preventDefault();noteSave();}
+  });
+  addEventListener('beforeunload',e=>{if(notesState.dirty){e.preventDefault();e.returnValue='';}});
+}
+
+
 function renderPhases(phases){
   $('#phases').innerHTML=phases.map(p=>{
     const st=state.statuses[String(p.id)]||{};
@@ -1340,6 +1635,7 @@ function renderPhases(phases){
       <div class="foot">
         <button data-run="${p.id}" class="${gated?'warn':''}">${status==='done'?'Re-run':'Run'}</button>
         ${rounds.length?`<button class="ghost" data-round="${rounds[0].round}">Round ${rounds[0].round}</button>`:''}
+        <button class="ghost" data-note-phase="${p.id}" title="Write a note about this phase">Note</button>
         ${gated?'<span class="small" title="needs Active">target traffic</span>':''}
         <span class="meta"><span class="status ${status}"><span class="dot"></span>${status}</span>
         ${count?`<span>${count.toLocaleString()}</span>`:''}
@@ -1347,6 +1643,7 @@ function renderPhases(phases){
       </div></div>`;
   }).join('');
   document.querySelectorAll('[data-run]').forEach(b=>b.onclick=()=>runPhase(+b.dataset.run));
+  document.querySelectorAll('[data-note-phase]').forEach(b=>b.onclick=()=>noteForPhase(+b.dataset.notePhase));
   document.querySelectorAll('[data-round]').forEach(b=>b.onclick=()=>{
     showView('workflow');
     setTimeout(()=>{const el=document.getElementById('wfRound-'+b.dataset.round); if(el) el.scrollIntoView({behavior:'smooth',block:'center'});},400);
@@ -2319,7 +2616,7 @@ async function refresh(first){
     if(empty) empty.remove();          // history arrived: drop the placeholder
   }
 }
-const VIEWS=['workflow','capture','home','projects','artifacts','tips','explain','settings'];
+const VIEWS=['workflow','capture','notes','home','projects','artifacts','tips','explain','settings'];
 // the tab reads "Overview" but the view id is `home`; accept both in a URL
 const VIEW_ALIASES={overview:'home',phases:'home',settings:'settings'};
 function normaliseView(v){
@@ -2832,6 +3129,41 @@ class Handler(BaseHTTPRequestHandler):
             rows = project_rows(self.base, current, owner=user.get("owner") or user["username"])
             return self._json({"projects": rows, "selected": current,
                                "total": len(rows)})
+        if path == "/api/notes":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "notes": [], "templates": notes_mod.TEMPLATES,
+                               "message": "no engagement"}, 404)
+            notes_mod.ensure_example(eng)
+            return self._json({"ok": True, "notes": notes_mod.list_notes(eng),
+                               "templates": notes_mod.TEMPLATES,
+                               "limit": notes_mod.MAX_BODY})
+        if path == "/api/notes/get":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            try:
+                return self._json({"ok": True, "note": notes_mod.read(eng, qs.get("id", [""])[0])})
+            except (FileNotFoundError, ValueError) as exc:
+                return self._json({"ok": False, "message": str(exc)}, 404)
+        if path == "/api/notes/export":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            try:
+                note = notes_mod.read(eng, qs.get("id", [""])[0])
+            except (FileNotFoundError, ValueError) as exc:
+                return self._json({"ok": False, "message": str(exc)}, 404)
+            raw = notes_mod._dump({"id": note["id"], "title": note["title"],
+                                   "tags": note["tags"], "created": note["created"],
+                                   "updated": note["updated"], "phase": note["phase"],
+                                   "host": note["host"]}, note["body"])
+            return self._bytes(raw.encode("utf-8"), f'{note["id"]}.md',
+                               "text/markdown; charset=utf-8")
+
         if path == "/api/workflow":
             eng = _selected_eng(self.base, qs.get("eng", [None])[0],
                                 owner=user.get("owner") or user["username"])
@@ -2999,6 +3331,7 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/keys", "/api/keys/revoke", "/api/stop",
                          "/api/projects/archive", "/api/ask", "/api/skill/install",
                          "/api/ingest", "/api/attack/run", "/api/tool/run", "/api/install",
+                         "/api/notes/save", "/api/notes/delete", "/api/notes/preview",
                          "/api/wordlists"}
         if path in write_actions and not self._csrf_ok(self._row):
             return self._json({"ok": False, "message": "missing or invalid CSRF token"}, 403)
@@ -3152,6 +3485,32 @@ class Handler(BaseHTTPRequestHandler):
             ok = self.auth.revoke_key(str(body.get("id", "")),
                                       None if user.get("role") == "admin" else user["username"])
             return self._json({"ok": ok}, 200 if ok else 404)
+        if path == "/api/notes/save":
+            eng = _selected_eng(self.base, body.get("eng"),
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            try:
+                note = notes_mod.save(eng, body.get("id") or None, body.get("body") or "",
+                                      title=body.get("title"), tags=body.get("tags"),
+                                      phase=str(body.get("phase") or ""),
+                                      host=str(body.get("host") or ""),
+                                      template=str(body.get("template") or ""))
+            except ValueError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            return self._json({"ok": True, "note": note})
+        if path == "/api/notes/delete":
+            eng = _selected_eng(self.base, body.get("eng"),
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            try:
+                gone = notes_mod.delete(eng, str(body.get("id") or ""))
+            except ValueError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            return self._json({"ok": gone, "message": "" if gone else "no such note"})
+        if path == "/api/notes/preview":
+            return self._json({"ok": True, "html": notes_mod.render(str(body.get("body") or ""))})
         if path == "/api/engagement":
             return self._handle_new_engagement(body, user)
         if path == "/api/scope":
