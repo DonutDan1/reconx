@@ -250,5 +250,142 @@ class TestLiveToolState(unittest.TestCase):
         self.assertNotIn("self._seq = 0", inspect.getsource(dashboard.RunManager.emit))
 
 
+
+class TestStatusCategories(unittest.TestCase):
+    def test_classes(self):
+        from reconx import shots
+
+        self.assertEqual(shots.status_class(200), "2xx")
+        self.assertEqual(shots.status_class(302), "3xx")
+        self.assertEqual(shots.status_class(403), "4xx")
+        self.assertEqual(shots.status_class(503), "5xx")
+        self.assertEqual(shots.status_class(0), "failed")
+        self.assertEqual(shots.status_class(None), "failed")
+        self.assertEqual(shots.status_class("nonsense"), "failed")
+
+    def test_counts_group_by_class(self):
+        from reconx import shots
+
+        rows = [{"status": 200, "failed": False}, {"status": 301, "failed": False},
+                {"status": 404, "failed": False}, {"status": 500, "failed": True}]
+        self.assertEqual(shots.categories(rows),
+                         {"2xx": 1, "3xx": 1, "4xx": 1, "failed": 1})
+
+    def test_shot_rows_carry_a_class(self):
+        eng = make_eng()
+        (eng.screenshots / "https---a.example.com-443.jpeg").write_bytes(b"x")
+        write_db(eng, [{"url": "https://a.example.com", "status": 403,
+                        "filename": "https---a.example.com-443.jpeg"}])
+        data = shots.summary(eng)
+        self.assertEqual(data["shots"][0]["class"], "4xx")
+        self.assertEqual(data["categories"], {"4xx": 1})
+
+
+class TestDeleteCapture(unittest.TestCase):
+    def test_removes_the_file_and_the_row(self):
+        eng = make_eng()
+        name = "https---a.example.com-443.jpeg"
+        (eng.screenshots / name).write_bytes(b"x")
+        write_db(eng, [{"url": "https://a.example.com", "status": 200, "filename": name}])
+        result = shots.delete(eng, name)
+        self.assertTrue(result["deleted"])
+        self.assertFalse((eng.screenshots / name).exists())
+        self.assertEqual(shots.summary(eng)["total"], 0)
+
+    def test_refuses_paths_outside_the_project(self):
+        eng = make_eng()
+        (eng.root / "meta.json").write_text("{}")
+        result = shots.delete(eng, "../meta.json")
+        self.assertFalse(result["deleted"])
+        self.assertTrue((eng.root / "meta.json").exists())
+
+    def test_unknown_name_is_not_an_error(self):
+        eng = make_eng()
+        self.assertFalse(shots.delete(eng, "nope.jpeg")["deleted"])
+
+    def test_api_route_is_admin_only(self):
+        import inspect
+
+        from reconx import dashboard
+
+        source = inspect.getsource(dashboard)
+        marker = 'if path == "/api/shot/delete":'
+        self.assertIn(marker, source, "the delete route must be handled, not just listed")
+        block = source[source.index(marker):]
+        self.assertIn('role") != "admin"', block[:400])
+        # and it must be a write action, so CSRF applies
+        self.assertIn('"/api/shot/delete"', source[:source.index(marker)])
+
+    def test_bulk_delete_a_whole_category(self):
+        eng = make_eng()
+        rows = [("https---a.example.com-443.jpeg", 200), ("https---b.example.com-443.jpeg", 301),
+                ("https---c.example.com-443.jpeg", 403), ("https---d.example.com-443.jpeg", 404),
+                ("https---e.example.com-443.jpeg", 500)]
+        for name, _ in rows:
+            (eng.screenshots / name).write_bytes(b"x")
+        write_db(eng, [{"url": f"https://{n.split('---')[1].split('-443')[0]}",
+                        "status": code, "filename": n} for n, code in rows])
+
+        names = shots.filtered_names(eng, want_class="4xx")
+        self.assertEqual(sorted(names),
+                         ["https---c.example.com-443.jpeg", "https---d.example.com-443.jpeg"])
+        result = shots.delete_many(eng, names)
+        self.assertEqual(result["files"], 2)
+        self.assertEqual(result["rows"], 2)
+        self.assertEqual(shots.summary(eng)["total"], 3)
+        remaining = {s["class"] for s in shots.summary(eng)["shots"]}
+        self.assertNotIn("4xx", remaining)
+
+    def test_bulk_delete_honours_the_visible_filter(self):
+        eng = make_eng()
+        rows = [("https---admin.example.com-443.jpeg", 200, "Admin panel"),
+                ("https---api.example.com-443.jpeg", 200, "API docs")]
+        for name, _, _ in rows:
+            (eng.screenshots / name).write_bytes(b"x")
+        write_db(eng, [{"url": n.split("---")[1].rsplit("-443", 1)[0],
+                        "status": code, "title": title, "filename": n}
+                       for n, code, title in rows])
+        # 2xx + a search that matches one of them
+        names = shots.filtered_names(eng, want_class="2xx", needle="admin")
+        self.assertEqual(names, ["https---admin.example.com-443.jpeg"])
+        self.assertEqual(shots.filtered_names(eng, want_class="2xx"), [r[0] for r in rows])
+
+    def test_bulk_delete_ignores_names_outside_the_project(self):
+        eng = make_eng()
+        (eng.screenshots / "ok.jpeg").write_bytes(b"x")
+        (eng.root / "meta.json").write_text("{}")
+        write_db(eng, [{"url": "https://a", "status": 200, "filename": "ok.jpeg"}])
+        result = shots.delete_many(eng, ["../meta.json", "ok.jpeg"])
+        self.assertEqual(result["files"], 1)          # only the real one
+        self.assertTrue((eng.root / "meta.json").exists())
+
+    def test_api_bulk_delete_is_admin_only_and_filter_scoped(self):
+        import inspect
+
+        from reconx import dashboard
+
+        source = inspect.getsource(dashboard)
+        marker = 'if path == "/api/shot/delete":'
+        block = source[source.index(marker):source.index(marker) + 2600]
+        self.assertIn('role") != "admin"', block)
+        self.assertIn("filtered_names", block)
+        self.assertIn("class_=klass", block, "the bulk delete must be audited")
+
+    def test_ui_has_a_delete_all_for_the_selected_category(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        for needle in ("shotsCatDel", "shotDeleteCategory", "Delete all ${n} in ${shotsState.cls}",
+                       "confirmation did not match"):
+            self.assertIn(needle, page)
+
+    def test_ui_has_categories_and_delete(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        for needle in ("shotsRenderCats", "data-cat", "shotDelete", "data-del", "/api/shot/delete"):
+            self.assertIn(needle, page)
+
+
 if __name__ == "__main__":
     unittest.main()

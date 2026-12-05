@@ -453,6 +453,35 @@ def cmd_scope(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
+def cmd_bot(args) -> int:
+    """Start the Discord bot, or exercise its formatting locally."""
+    from . import bot as bot_mod
+    from . import botconfig as botcfg
+
+    try:
+        config = botcfg.load(getattr(args, "config", None))
+    except botcfg.BotConfigError as exc:
+        print(str(exc))
+        return 2
+    if getattr(args, "channel", None):
+        config["channel_id"] = str(args.channel)
+    if getattr(args, "guild", None):
+        config["guild_id"] = str(args.guild)
+
+    if getattr(args, "dry_run", None):
+        numbers = sorted({int(n) for n in str(args.phases).replace(" ", "").split(",") if n})
+        return bot_mod.dry_run(config, args.dry_run, phases=numbers)
+
+    bot = bot_mod.Bot(config)
+    print(f"reconx bot — {botcfg.describe(config)}")
+    print("commands: /hunt /status /stop /phases /artifacts /scope")
+    try:
+        bot.serve()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    return 0
+
+
 def cmd_run(args) -> int:
     eng = _load_eng(args.eng)
     try:
@@ -1050,6 +1079,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--eng", default=None)
     s.add_argument("--add", action="append", metavar="HOST|CIDR")
     s.set_defaults(func=cmd_scope)
+
+    bt = sub.add_parser("bot", help="run the Discord bot (one target in, reports per phase)")
+    bt.add_argument("--config", default=None, help="path to bot.json (default ~/.config/reconx/bot.json)")
+    bt.add_argument("--channel", default=None, help="override the channel id to post into")
+    bt.add_argument("--guild", default=None, help="guild id (registers commands there, not globally)")
+    bt.add_argument("--dry-run", metavar="TARGET", default=None,
+                    help="run one phase locally and print the embeds instead of posting")
+    bt.add_argument("--phases", default="1,3,5,7", help="phases for --dry-run (default 1,3,5,7)")
+    bt.set_defaults(func=cmd_bot)
 
     r = sub.add_parser("run", help="run phases against an engagement")
     r.add_argument("--eng", default=None)

@@ -54,6 +54,20 @@ class Tool:
                 return found
         return None
 
+    def launch(self) -> list[str]:
+        """The argv prefix that actually starts this tool.
+
+        A wrapper script is a program: run it. A bare ``.py`` needs an interpreter, and
+        running ``python3`` on a shell wrapper is a SyntaxError — which is exactly how
+        dnscan died ("exec /usr/bin/python3 ... ^^^^ invalid syntax").
+        """
+        found = self.path()
+        if not found:
+            return []
+        if found.endswith(".py"):
+            return ["python3", found]
+        return [found]
+
     @property
     def available(self) -> bool:
         return self.path() is not None

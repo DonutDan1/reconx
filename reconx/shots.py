@@ -64,6 +64,89 @@ def _url_from_filename(name: str) -> str:
     return f"{scheme}://{host}"
 
 
+def status_class(code) -> str:
+    """2xx / 3xx / 4xx / 5xx / failed — the categories the UI filters on."""
+    if code is None:
+        return "failed"
+    try:
+        value = int(code)
+    except (TypeError, ValueError):
+        return "failed"
+    if value <= 0:
+        return "failed"
+    return f"{value // 100}xx" if value < 600 else "other"
+
+
+def categories(shots: list[dict]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for shot in shots:
+        key = status_class(shot.get("status")) if not shot.get("failed") else "failed"
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def delete(eng, name: str) -> dict:
+    """Remove one capture: the image file, and its row when the DB is writable.
+
+    Never raises for a missing file — the caller gets what happened:
+    ``{"deleted": bool, "file": bool, "row": bool, "reason": str}``.
+    """
+    path = shot_path(eng, name)
+    result = {"deleted": False, "file": False, "row": False, "reason": ""}
+    if path is not None:
+        try:
+            path.unlink()
+            result["file"] = True
+        except OSError as exc:
+            result["reason"] = str(exc)
+    db_path = _db_path(eng)
+    if db_path.is_file():
+        try:
+            db = sqlite3.connect(db_path, timeout=5)
+            cur = db.execute("delete from results where filename = ?", (name,))
+            db.commit()
+            result["row"] = cur.rowcount > 0
+            db.close()
+        except sqlite3.Error as exc:
+            result["reason"] = result["reason"] or str(exc)
+    result["deleted"] = result["file"] or result["row"]
+    return result
+
+
+def delete_many(eng, names: list[str]) -> dict:
+    """Delete several captures at once: files first, then their rows in one transaction."""
+    wanted = [n for n in names if n and shot_path(eng, n)]
+    rows_wanted = [n for n in names if n]
+    removed_files = 0
+    missing: list[str] = []
+    for name in rows_wanted:
+        path = shot_path(eng, name)
+        if path is None:
+            missing.append(name)
+            continue
+        try:
+            path.unlink()
+            removed_files += 1
+        except OSError:
+            missing.append(name)
+    removed_rows = 0
+    db_path = _db_path(eng)
+    if db_path.is_file() and rows_wanted:
+        try:
+            db = sqlite3.connect(db_path, timeout=10)
+            for chunk_start in range(0, len(rows_wanted), 400):
+                chunk = rows_wanted[chunk_start:chunk_start + 400]
+                marks = ",".join("?" * len(chunk))
+                cur = db.execute(f"delete from results where filename in ({marks})", chunk)
+                removed_rows += cur.rowcount if cur.rowcount > 0 else 0
+            db.commit()
+            db.close()
+        except sqlite3.Error:
+            pass
+    return {"deleted": removed_files + removed_rows, "files": removed_files,
+            "rows": removed_rows, "skipped": missing}
+
+
 def list_shots(eng) -> list[dict]:
     """Every capture, newest first, DB rows and loose files merged on filename."""
     root = Path(eng.screenshots)
@@ -93,6 +176,7 @@ def list_shots(eng) -> list[dict]:
             "failed": bool(row.get("failed")),
             "failed_reason": row.get("failed_reason") or "",
             "image": bool(path),
+            "class": "failed" if row.get("failed") else status_class(row.get("response_code")),
         })
     for name, path in files.items():
         if name in seen:
@@ -102,6 +186,7 @@ def list_shots(eng) -> list[dict]:
             "status": None, "title": "", "protocol": "",
             "bytes": path.stat().st_size, "tech": [], "probed_at": "",
             "failed": False, "failed_reason": "", "image": True,
+            "class": status_class(None),
         })
     shots.sort(key=lambda s: (s["failed"], s["url"]))
     return shots
@@ -138,10 +223,39 @@ def content_type(path: Path) -> str:
     return "application/octet-stream"
 
 
+def matches(shot: dict, *, needle: str = "", want_class: str = "",
+            only_failed: bool = False) -> bool:
+    """The one definition of "is this capture in the current filter"."""
+    if want_class and str(shot.get("class")) != want_class:
+        return False
+    if needle:
+        haystack = f"{shot.get('url', '')} {shot.get('title', '')} " + \
+                   " ".join(shot.get("tech") or [])
+        if needle.lower() not in haystack.lower():
+            return False
+    if only_failed and not (shot.get("failed") or not shot.get("image")):
+        return False
+    return True
+
+
+def filtered_names(eng, *, needle: str = "", want_class: str = "",
+                   only_failed: bool = False) -> list[str]:
+    """The captures the user is currently looking at — what a bulk delete removes."""
+    return [s["name"] for s in list_shots(eng)
+            if matches(s, needle=needle, want_class=want_class, only_failed=only_failed)]
+
+
+def category_names(eng, klass: str) -> list[str]:
+    """Every capture in a status class (``2xx`` … ``failed``) for this project."""
+    want = (klass or "").lower()
+    return [s["name"] for s in list_shots(eng) if str(s.get("class")) == want]
+
+
 def summary(eng) -> dict:
     shots = list_shots(eng)
     return {
         "shots": shots,
+        "categories": categories(shots),
         "total": len(shots),
         "captured": sum(1 for s in shots if s["image"]),
         "failed": sum(1 for s in shots if s["failed"]),

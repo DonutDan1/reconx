@@ -565,8 +565,12 @@ Four views behind one header — **Overview**, **Artifacts**, **Tips**, **Explai
   takeovers / scanner hits), the thirteen phase cards with status, result count and
   duration, and a human-readable run log that flags non-zero exits in red.
 - **Metadata** — every gowitness capture with its metadata: thumbnail, URL, status,
-  title, technology, probe time; filter, "only failed", and a detail panel. Thumbnails load
-  lazily, so a project with thousands of hosts still opens fast.
+  title, technology, probe time. Status **categories** (2xx/3xx/4xx/5xx/failed) are chips
+  with live counts, so "show me everything that answered 403" is one click; each card has a
+  delete button that removes the image and its gowitness row, or a *Delete all N in 4xx*
+  button that clears an entire category (type the class name to confirm; it removes exactly
+  the cards on screen, search and "only failed" included). Admin only.
+  Thumbnails load lazily, so a project with thousands of hosts still opens fast.
 - **Artifacts** — grouped by the phase that produced each file (with the workflow round
   chips on the group header), line counts, and the file's phase also shown next to its
   name in the preview; the most useful one opens
@@ -709,6 +713,56 @@ phases. Every phase lists its tools with a checkbox and an order number:
 
 The plan is one host-wide settings section (`plan` in `settings.json`), so a CLI run obeys
 the same choices the dashboard shows. Editing it requires admin.
+
+## Discord bot: one target in, a report per phase
+
+`reconx bot` turns a Discord channel into a recon console. No library, no extra
+dependency — it speaks the gateway and REST protocols directly.
+
+```bash
+# 1. create the app at discord.com/developers/applications, add a Bot, copy the token
+# 2. invite it with scopes bot + applications.commands
+install -d -m 700 ~/.config/reconx
+cat > ~/.config/reconx/bot.json <<'JSON'
+{
+  "token": "YOUR-BOT-TOKEN",
+  "channel_id": "123456789012345678",
+  "guild_id": "987654321098765432",
+  "allow_users": ["111111111111111111"],
+  "allow_roles": [],
+  "allow_active": false
+}
+JSON
+chmod 600 ~/.config/reconx/bot.json
+
+reconx bot                                   # connect and register /hunt
+reconx bot --dry-run example.com --phases 1  # print the embeds, post nothing
+```
+
+| Command | What it does |
+|---|---|
+| `/hunt target:[domain]` | Creates (or reuses) the project and runs every phase in order |
+| `/status` | What is running now, plus the last run's per-phase numbers |
+| `/stop` | Stops the run in flight — the current tool is terminated |
+| `/phases` | The phase map with each phase's last status |
+| `/artifacts name:alive.txt` | Head and size of one artifact |
+| `/scope add:*.acme.io` | Extend the current project's scope |
+
+Accepts `example.com`, `*.example.com`, `https://host/path` or `10.0.0.0/24`.
+
+**After every phase** the bot posts an embed with the phase's result count, elapsed time,
+artifacts and their line counts, the state of every tool (`✔ ok · ✖ failed · ⏱ timeout`),
+the problems it hit and anything the phase did not attempt. The run ends with a summary.
+
+**Safety.** The bot is a client of reconx, not a way around it:
+
+- Starting runs needs an allow-listed user or role (or `allow_all: true` on a private
+  server); the token lives in a 0600 file and is never echoed.
+- Scope is enforced by reconx, so a target the project does not cover is dropped exactly as
+  it would be from the CLI.
+- Active phases (brute force, port scan, DAST) need `allow_active: true` **and** the
+  `active` option on `/hunt` — the bot never sends payloads unasked.
+- The bot holds one run at a time; a second `/hunt` is refused rather than queued.
 
 ## Notes: the Markdown notebook
 

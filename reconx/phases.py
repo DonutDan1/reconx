@@ -528,8 +528,8 @@ def phase2_active(ctx: Ctx) -> dict:
             ctx.note("no resolver list; dnsx used system resolvers")
 
     if ctx.on("dnscan"):
-        script = registry.get("dnscan").path() or "dnscan.py"
-        ctx.run(["python3", script, "-d", dom, "-w", str(wl), "-t", "50"],
+        # the wrapper pins the interpreter that has netaddr/dnspython baked in
+        ctx.run([*registry.get("dnscan").launch(), "-d", dom, "-w", str(wl), "-t", "50"],
                 "subs_dnscan.txt", timeout=1800)
         produced.append("subs_dnscan.txt"); used.append("dnscan")
 
@@ -864,8 +864,8 @@ def phase6_vhost(ctx: Ctx) -> dict:
 
     if ctx.on("hosthunter"):
         write_lines(ctx.path(".hh_in.txt"), ips)
-        script = registry.get("hosthunter").path()
-        ctx.run(["python3", str(script), str(ctx.path(".hh_in.txt"))], "vhost_hosthunter.txt", timeout=600)
+        ctx.run([*registry.get("hosthunter").launch(), str(ctx.path(".hh_in.txt"))],
+                "vhost_hosthunter.txt", timeout=600)
         ctx.path(".hh_in.txt").unlink(missing_ok=True)
         if ctx.path("vhost_hosthunter.txt").exists():
             produced.append("vhost_hosthunter.txt"); used.append("hosthunter")
@@ -1469,8 +1469,7 @@ def phase10_source(ctx: Ctx) -> dict:
                  "add it under Settings → Provider API keys")
     else:
         if ctx.on("gitdorker"):
-            script = registry.get("gitdorker").path()
-            ctx.run(["python3", str(script), "-tf", token, "-q", ctx.domain,
+            ctx.run([*registry.get("gitdorker").launch(), "-tf", token, "-q", ctx.domain,
                      "-d", "dorks/medium_dorks.txt"], "gitdorker.txt", timeout=1200)
             if ctx.path("gitdorker.txt").exists():
                 produced.append("gitdorker.txt"); used.append("gitdorker")

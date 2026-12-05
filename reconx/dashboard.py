@@ -747,6 +747,17 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
 .shot .t2{font:10.5px var(--sans);color:var(--faint);overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap;margin-top:2px;min-height:14px}
 .shot .ft{display:flex;gap:5px;align-items:center;margin-top:6px;flex-wrap:wrap}
+.shot .ft .del{margin-left:auto;background:transparent;border:1px solid var(--line);color:var(--faint);
+  border-radius:5px;font:600 10px var(--mono);padding:1px 5px;cursor:pointer}
+.shot .ft .del:hover{color:#fca5a5;border-color:#7f2a30;background:#2e1414}
+.catbar{display:flex;gap:5px}
+.catchip{background:#0d1218;border:1px solid var(--line);color:var(--muted);border-radius:6px;
+  font:600 10.5px var(--mono);padding:4px 8px;cursor:pointer}
+.catchip b{color:var(--faint);font-weight:600}
+.catchip:hover{border-color:var(--accent)}
+.catchip.on{color:var(--accent);border-color:var(--accent);background:var(--accent-dim)}
+.catchip.on b{color:var(--accent)}
+#shotsCatDel{white-space:nowrap;font-size:11px}
 .chip-s{font:600 9.5px var(--mono);padding:2px 5px;border-radius:4px;border:1px solid var(--line);
   color:var(--muted)}
 .chip-s.s2{color:#8ee7b8;border-color:#1c4a3a}
@@ -1009,6 +1020,8 @@ details.acc.card > *:not(summary){margin-top:10px}
         <p class="small" id="shotsSub" style="margin:4px 0 0;color:var(--faint)">loading…</p>
       </div>
       <div class="row" style="margin-left:auto;gap:8px">
+        <div id="shotsCats" class="catbar"></div>
+        <button id="shotsCatDel" class="danger sm" style="display:none">Delete all</button>
         <input id="shotsQ" placeholder="filter url, title, tech…" autocomplete="off" style="min-width:240px">
         <label class="small" style="display:flex;align-items:center;gap:6px">
           <input type="checkbox" id="shotsFailed"> only failed / missing</label>
@@ -1705,7 +1718,7 @@ function toolStatesRow(st,planned){
 }
 
 // ------------------------------------------------------------------ metadata (screenshots)
-const shotsState={rows:[],offset:0,limit:120,total:0,current:null};
+const shotsState={rows:[],offset:0,limit:120,total:0,current:null,cats:{},cls:''};
 function shotImg(name,stamp){
   const base=(BASE||'').replace(/\/$/,'');
   return base+'/api/shot?eng='+encodeURIComponent(state.eng)+
@@ -1713,14 +1726,64 @@ function shotImg(name,stamp){
     (TOKEN?'&token='+encodeURIComponent(TOKEN):'');
 }
 function shotClass(s){ return s>=200&&s<300?'s2':s>=300&&s<400?'s3':s>=400&&s<500?'s4':s>=500?'s5':''; }
+function shotsRenderCats(){
+  const box=document.getElementById('shotsCats');
+  const cats=shotsState.cats||{};
+  const order=['2xx','3xx','4xx','5xx','failed','other'];
+  const total=Object.values(cats).reduce((a,b)=>a+b,0);
+  box.innerHTML=[['','all',total],...order.filter(k=>cats[k]).map(k=>[k,k,cats[k]])]
+    .map(([key,label,n])=>`<button class="catchip${shotsState.cls===key?' on':''}"
+       data-cat="${esc(key)}">${esc(label)} <b>${n}</b></button>`).join('');
+  box.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{
+    shotsState.cls=b.dataset.cat||''; shotsLoad(false);
+  });
+  const del=document.getElementById('shotsCatDel');
+  if(del){
+    const n=shotsState.total||0;
+    del.style.display=shotsState.cls?'inline-flex':'none';
+    del.textContent=`Delete all ${n} in ${shotsState.cls}`;
+    del.disabled=!n;
+    del.onclick=()=>shotDeleteCategory();
+  }
+}
+async function shotDeleteCategory(){
+  const cls=shotsState.cls; if(!cls) return;
+  const n=shotsState.total||0; if(!n) return;
+  const typed=prompt(`Delete all ${n} capture(s) in ${cls}?\n\n`
+    +`This removes the image files and their gowitness rows. It cannot be undone.\n\n`
+    +`Type ${cls} to confirm:`);
+  if(typed===null) return;
+  if(typed.trim().toLowerCase()!==cls) return toast('not deleted — confirmation did not match','err');
+  const q=document.getElementById('shotsQ').value.trim();
+  const r=await api('/api/shot/delete',{method:'POST',body:JSON.stringify({
+    eng:state.eng, class:cls, q, failed:document.getElementById('shotsFailed').checked?1:0})});
+  if(!r||!r.ok) return toast((r&&r.message)||'delete failed','err');
+  toast(r.message||'deleted','ok');
+  document.getElementById('shotsDetail').innerHTML='';
+  shotsState.current=null;
+  shotsLoad(false);
+}
+async function shotDelete(name, ev){
+  if(ev) ev.stopPropagation();
+  if(!confirm('Delete this capture?\n\n'+name+'\n\nThe image file and its gowitness row are removed.')) return;
+  const r=await api('/api/shot/delete',{method:'POST',body:JSON.stringify({eng:state.eng,name})});
+  if(!r||!r.ok) return toast((r&&r.message)||'delete failed','err');
+  toast('capture deleted','ok');
+  document.getElementById('shotsDetail').innerHTML='<div class="small" style="color:var(--faint)">Pick a capture to see its metadata.</div>';
+  shotsState.current=null; shotsLoad(false);
+}
+
 async function shotsLoad(more){
   if(!state.eng){document.getElementById('shotsGrid').innerHTML='<div class="small">no engagement selected</div>';return;}
   if(!more){ shotsState.offset=0; shotsState.rows=[]; }
   const q=encodeURIComponent(document.getElementById('shotsQ').value||'');
   const failed=document.getElementById('shotsFailed').checked?'&failed=1':'';
-  const d=await api(`/api/shots?eng=${encodeURIComponent(state.eng)}&q=${q}&limit=${shotsState.limit}&offset=${shotsState.offset}${failed}`);
+  const cls=shotsState.cls?'&class='+encodeURIComponent(shotsState.cls):'';
+  const d=await api(`/api/shots?eng=${encodeURIComponent(state.eng)}&q=${q}&limit=${shotsState.limit}&offset=${shotsState.offset}${failed}${cls}`);
   if(!d||!d.ok){document.getElementById('shotsGrid').innerHTML='<div class="small">screenshots unavailable</div>';return;}
-  shotsState.total=d.total; shotsState.rows=shotsState.rows.concat(d.shots||[]);
+  shotsState.total=d.total; shotsState.cats=d.categories||{};
+  shotsState.rows=shotsState.rows.concat(d.shots||[]);
+  shotsRenderCats();
   shotsState.offset=shotsState.rows.length;
   document.getElementById('shotsSub').textContent=
     `${d.total} of ${d.all} captures · ${d.captured} with an image · ${d.failed} failed`+
@@ -1741,13 +1804,16 @@ function shotsRender(){
         <div class="t2">${esc(s.title||'')}</div>
         <div class="ft">
           ${s.status!=null?`<span class="chip-s ${shotClass(s.status)}">${s.status}</span>`:''}
+          <span class="chip-s">${esc(s.class||'')}</span>
           ${s.tech.slice(0,2).map(t=>`<span class="chip-s">${esc(t)}</span>`).join('')}
+          <button class="del" data-del="${esc(s.name)}" title="Delete this capture">✕</button>
         </div>
       </div>
     </div>`).join('')
     + (shotsState.rows.length<shotsState.total
         ? '<button id="shotsMore" class="ghost">Load '+Math.min(shotsState.limit,shotsState.total-shotsState.rows.length)+' more</button>':'');
   grid.querySelectorAll('[data-shot]').forEach(el=>el.onclick=()=>shotOpen(rows[+el.dataset.shot]));
+  grid.querySelectorAll('[data-del]').forEach(el=>el.onclick=(ev)=>shotDelete(el.dataset.del,ev));
   const more=document.getElementById('shotsMore');
   if(more) more.onclick=()=>shotsLoad(true);
 }
@@ -1763,7 +1829,10 @@ function shotOpen(s){
   ].filter(([,v])=>v);
   document.getElementById('shotsDetail').innerHTML=
     (s.image?`<img src="${shotImg(s.name, s.probed_at||s.bytes)}" alt="">`:'<div class="small" style="color:var(--danger)">no image captured</div>')
-    +'<dl>'+bits.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')+'</dl>';
+    +'<dl>'+bits.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')+'</dl>'
+    +`<div class="row" style="margin-top:10px"><button class="danger sm" id="shotDelBtn">Delete capture</button></div>`;
+  const del=document.getElementById('shotDelBtn');
+  if(del) del.onclick=()=>shotDelete(s.name);
 }
 function shotsInit(){
   const q=document.getElementById('shotsQ');
@@ -3595,12 +3664,10 @@ class Handler(BaseHTTPRequestHandler):
             data = shots_mod.summary(eng)
             needle = (qs.get("q", [""])[0] or "").lower()
             only_failed = qs.get("failed", [""])[0] in ("1", "true")
-            rows = data["shots"]
-            if needle:
-                rows = [r for r in rows if needle in (r["url"] + " " + r["title"] + " "
-                                                      + " ".join(r["tech"])).lower()]
-            if only_failed:
-                rows = [r for r in rows if r["failed"] or not r["image"]]
+            want_class = (qs.get("class", [""])[0] or "").lower()
+            rows = [r for r in data["shots"]
+                    if shots_mod.matches(r, needle=needle, want_class=want_class,
+                                         only_failed=only_failed)]
             try:
                 limit = max(1, min(500, int(qs.get("limit", ["120"])[0])))
                 offset = max(0, int(qs.get("offset", ["0"])[0]))
@@ -3609,6 +3676,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "shots": rows[offset:offset + limit],
                                "total": len(rows), "all": data["total"],
                                "captured": data["captured"], "failed": data["failed"],
+                               "categories": data.get("categories") or {},
                                "directory": data["directory"], "db": data["db"],
                                "offset": offset, "limit": limit})
         if path == "/api/shot":
@@ -3839,7 +3907,7 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/projects/archive", "/api/ask", "/api/skill/install",
                          "/api/ingest", "/api/attack/run", "/api/tool/run", "/api/install",
                          "/api/notes/save", "/api/notes/delete", "/api/notes/preview",
-                         "/api/plan", "/api/plan/reset",
+                         "/api/plan", "/api/plan/reset", "/api/shot/delete",
                          "/api/wordlists"}
         if path in write_actions and not self._csrf_ok(self._row):
             return self._json({"ok": False, "message": "missing or invalid CSRF token"}, 403)
@@ -3993,6 +4061,41 @@ class Handler(BaseHTTPRequestHandler):
             ok = self.auth.revoke_key(str(body.get("id", "")),
                                       None if user.get("role") == "admin" else user["username"])
             return self._json({"ok": ok}, 200 if ok else 404)
+        if path == "/api/shot/delete":
+            if user.get("role") != "admin":
+                return self._json({"ok": False, "message": "admin only"}, 403)
+            eng = _selected_eng(self.base, body.get("eng"),
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            name = str(body.get("name") or "")
+            names = body.get("names") or ([name] if name else [])
+            klass = str(body.get("class") or "").lower().strip()
+            if klass or body.get("all"):
+                # "delete everything that answered 403" - resolved here against the same
+                # rows the UI shows, never a list sent from the browser
+                names = shots_mod.filtered_names(
+                    eng, needle=str(body.get("q") or ""), want_class=klass,
+                    only_failed=bool(body.get("failed")))
+            names = [str(n) for n in names if str(n).strip()]
+            if not names:
+                return self._json({"ok": False, "deleted": 0,
+                                   "message": "nothing matched to delete"})
+            if len(names) == 1:
+                result = shots_mod.delete(eng, names[0])
+                payload = {"ok": result["deleted"], **result,
+                           "message": "" if result["deleted"]
+                           else (result["reason"] or "nothing to delete")}
+            else:
+                result = shots_mod.delete_many(eng, names)
+                payload = {"ok": result["deleted"] > 0, **result,
+                           "message": f"deleted {result['files']} capture(s)"}
+            self.auth.audit("screenshot_delete", user["username"], self._client_ip(),
+                            eng=eng.name, names=names[:50], class_=klass,
+                            count=len(names), **{k: v for k, v in result.items()
+                                                 if k in ("files", "rows", "skipped")})
+            return self._json(payload)
+
         if path == "/api/plan":
             if user.get("role") != "admin":
                 return self._json({"ok": False, "message": "admin only"}, 403)
