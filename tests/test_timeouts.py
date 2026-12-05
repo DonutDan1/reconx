@@ -172,6 +172,90 @@ class TestOutputCap(unittest.TestCase):
             "RECONX_MAX_OUTPUT_MB", "256")) * 1024 * 1024)
 
 
+class TestAddressTargets(unittest.TestCase):
+    """`-d IP:PORT` normalised to the bare IP and every phase then probed 80/443."""
+
+    def _eng_with_ports(self, target: str):
+        home = Path(tempfile.mkdtemp())
+        base = home / "engagements"
+        base.mkdir(parents=True)
+        return Engagement.create(target, base, "lab", owner="local")
+
+    def test_the_port_survives_engagement_creation(self):
+        eng = self._eng_with_ports("10.0.0.5:8443")
+        self.assertEqual(eng.domain, "10.0.0.5")
+        self.assertEqual(eng.meta["ports"], [8443])
+
+    def test_probe_targets_keep_the_port(self):
+        ctx, eng = make_ctx()
+        eng.meta["ports"] = [8443]
+        self.assertEqual(ctx.probe_targets(["10.0.0.5"]), ["10.0.0.5:8443"])
+        # a URL already carrying a port is left alone
+        self.assertEqual(ctx.probe_targets(["http://10.0.0.5:9000/"]),
+                         ["http://10.0.0.5:9000/"])
+
+    def test_probe_targets_are_unchanged_without_ports(self):
+        ctx, _ = make_ctx()
+        self.assertEqual(ctx.probe_targets(["a.example.com"]), ["a.example.com"])
+
+    def test_an_address_target_seeds_the_probe_list(self):
+        eng = self._eng_with_ports("10.0.0.5:8443")
+        gov = Governor(PROFILES["light"])
+        run = runner_mod.Runner(gov, eng.logs, eng.artifacts,
+                                extra_env={"HOME": os.path.expanduser("~")})
+        ctx = phases_mod.Ctx(eng=eng, runner=run, gov=gov, active=True, opts={"caps": {}})
+        res = phases_mod.phase5_alive(ctx)
+        self.assertEqual((eng.artifacts / "subs_all.txt").read_text().split(),
+                         ["10.0.0.5"])
+        self.assertTrue(any("address target" in n for n in res["notes"]), res["notes"])
+
+    def test_known_ports_are_scanned_explicitly(self):
+        source = inspect.getsource(phases_mod.phase11_ports)
+        self.assertIn("known_ports", source)
+        self.assertIn('"-p"', source, "the port that made the host live must be passed")
+        self.assertIn("exclude-ports", source)
+
+
+class TestFallbackSemantics(unittest.TestCase):
+    def test_a_partial_result_is_not_replaced_by_a_fallback(self):
+        ctx, _ = make_ctx()
+        calls = []
+        ctx.runner.run = lambda argv, out, **kw: (calls.append(argv[0]),
+                                                  runner_mod.Result(argv, 1, None, 7, 1.0))[1]
+        ctx.run(["primary"], "x.txt", timeout=10,
+                fallback=[{"argv": ["secondary"], "timeout": 10}])
+        self.assertEqual(calls, ["primary"], "7 lines of coverage must not be re-scanned")
+        self.assertTrue(any("keeping them" in n for n in ctx.notes))
+
+    def test_an_empty_failure_does_fall_back(self):
+        ctx, _ = make_ctx()
+        calls = []
+
+        def fake(argv, out, **kw):
+            calls.append(argv[0])
+            state = 1 if argv[0] == "primary" else 0
+            return runner_mod.Result(argv, state, None, 0, 1.0)
+
+        ctx.runner.run = fake
+        ctx.run(["primary"], "x.txt", timeout=10,
+                fallback=[{"argv": ["secondary"], "timeout": 10}])
+        self.assertEqual(calls, ["primary", "secondary"])
+
+    def test_two_empty_batch_failures_stop_the_sweep(self):
+        ctx, eng = make_ctx(budget=900)
+        items = [f"h{i}" for i in range(20)]
+        calls = []
+
+        def always_fail(argv, out, **kw):
+            calls.append(1)
+            return runner_mod.Result(argv, 127, None, 0, 1.0)
+
+        ctx.runner.run = always_fail
+        ctx.run_chunked(lambda s: ["broken"], "out.txt", items, chunk=1, timeout=30)
+        self.assertEqual(len(calls), 2, "a tool that dies instantly must not be retried 20x")
+        self.assertTrue(any("two batches failed" in n for n in ctx.notes))
+
+
 class TestPhaseArgs(unittest.TestCase):
     """The tools must bound themselves; the phase must not rely on our kill."""
 

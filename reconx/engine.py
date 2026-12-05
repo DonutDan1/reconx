@@ -98,6 +98,24 @@ def resolve_phases(spec: str | None, active: bool, deep: bool) -> list[int]:
     return sorted(dict.fromkeys(out))
 
 
+def _canonical_order(numbers) -> list[int]:
+    """The order phases actually run in: the workflow's, then anything it does not list."""
+    try:
+        from . import workflow
+
+        order = [int(spec["phase"]) for spec in workflow.ROUNDS]
+    except Exception:                                     # noqa: BLE001 - never fatal
+        order = []
+    wanted = list(numbers)
+    out: list[int] = []
+    for number in order:
+        if number in wanted and number not in out:
+            out.append(number)
+    for number in sorted(n for n in wanted if n not in out):
+        out.append(number)
+    return out
+
+
 def run(
     eng: Engagement,
     numbers: list[int],
@@ -174,7 +192,8 @@ def run(
                               tool_states=states)
                 event = {**event, "tool_failures": failures, "tool_states": states}
         _tally(event)
-        on_event(event)
+        if on_event is not None:      # engine.run(on_event=None) is legal: CLI and tests
+            on_event(event)
 
     runner = Runner(gov, eng.logs, eng.artifacts, on_event=emit, dry_run=dry_run,
                     extra_env=user_env, cancel=cancel)
@@ -183,9 +202,11 @@ def run(
     # one budget for the whole phase: a phase whose tools each run to their own ceiling
     # can block a whole engagement (nuclei alone timed out at 3600 s five times)
     ctx.budget = float(getattr(gov.profile, "phase_budget", 1800))
-    # Phases depend on each other (5 merges what 1 found), so they always run in numeric
-    # order no matter what order a caller passes — the UI, the API and the CLI included.
-    numbers = sorted(dict.fromkeys(int(n) for n in numbers))
+    # Phases depend on each other (5 merges what 1 found, 4 needs 5's live hosts), so the
+    # order is fixed no matter what order a caller passes. It is the *workflow* order now,
+    # not 1..14: numeric put origin-IP (4) before alive detection (5) and ports (11)
+    # before the ASN/CIDR map (3) that feeds it.
+    numbers = _canonical_order(dict.fromkeys(int(n) for n in numbers))
     # A previous run that died left phases "running". Clear those before we start, but
     # keep the phases of *this* run as they are (they are about to be set again anyway).
     try:

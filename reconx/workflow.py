@@ -48,124 +48,100 @@ ROUNDS: tuple[dict, ...] = (
         "counter": ("subs_passive.txt", "Subdomains"),
     },
     {
-        "key": "consolidate1",
-        "round": 2,
-        "title": "Consolidate Subdomains & Discover Live Web Servers (pass 1 of 3)",
-        "phase": 5,
-        "why": (
-            "Each source returned its own list. Merge them into one deduplicated set, then "
-            "probe it: what answers HTTP is the real attack surface, and everything after "
-            "this point works on live hosts only."
-        ),
-        "tools": ("anew", "dnsx", "httpx"),
-        "counter": ("alive.txt", "Live Web Servers"),
-    },
-    {
         "key": "brute",
-        "round": 3,
-        "title": "Brute Force",
+        "round": 2,
+        "title": "DNS Brute Force & Permutations",
         "phase": 2,
         "why": (
             "Passive sources only know names somebody else already saw. Brute force asks "
-            "the resolver directly for candidate names -- this is the round that finds the "
-            "internal-sounding hosts, and it is the round that touches the target."
+            "the resolver directly for candidate names, then permutes what it found -- this "
+            "is the round that finds the internal-sounding hosts, and the round that "
+            "touches the target."
         ),
-        "tools": ("shuffledns", "puredns", "massdns", "dnsx", "gotator", "dnscan"),
+        "tools": ("puredns", "massdns", "dnsx", "dnscan", "gotator", "gungnir", "ffuf"),
         "counter": ("subs_active.txt", "Subdomains"),
     },
     {
-        "key": "consolidate2",
-        "round": 4,
-        "title": "Consolidate Subdomains & Discover Live Web Servers (pass 2 of 3)",
+        "key": "alive",
+        "round": 3,
+        "title": "Consolidate & Live Web Servers",
         "phase": 5,
         "why": (
-            "Brute force adds names to the map. Merge again and re-probe: hosts that were "
-            "unresolvable an hour ago are often live now, and you only pay for the new ones."
+            "Merge every source into one deduplicated set and probe it. What answers HTTP "
+            "is the real attack surface, and everything after this point works on live "
+            "hosts only. One pass, after scraping and brute force have both contributed."
         ),
-        "tools": ("anew", "dnsx", "httpx"),
-        "counter": ("alive.txt", "Live Web Servers"),
-    },
-    {
-        "key": "js",
-        "round": 5,
-        "title": "JavaScript Discovery",
-        "phase": 8,
-        "why": (
-            "Modern apps ship their API surface inside JavaScript. Crawl the live hosts, pull "
-            "the bundles, and read endpoints, parameters and keys out of them -- this is where "
-            "undocumented routes surface."
-        ),
-        "tools": ("subjs", "jsluice", "jsleak", "mantra", "js-recon", "gitleaks",
-                  "trufflehog"),
-        "counter": ("js_files.txt", "JS files"),
-    },
-    {
-        "key": "consolidate3",
-        "round": 6,
-        "title": "Consolidate Subdomains & Discover Live Web Servers (pass 3 of 3)",
-        "phase": 5,
-        "why": (
-            "JavaScript analysis also yields hostnames the DNS rounds never saw. Fold them in, "
-            "probe, and only then decide the URL scope target."
-        ),
-        "tools": ("anew", "dnsx", "httpx"),
+        "tools": ("anew", "dnsx", "httpx", "whatweb", "gowitness"),
         "counter": ("alive.txt", "Live Web Servers"),
     },
     {
         "key": "urls",
-        "round": 7,
-        "title": "URL & Endpoint Discovery",
+        "round": 4,
+        "title": "URLs, Endpoints & Parameters",
         "phase": 7,
         "why": (
-            "With live hosts known, harvest every URL that has ever existed for them: CDX "
-            "archives, crawlers, and the app's own links. URLs are the raw material for every "
-            "later test."
+            "Harvest every URL that has ever existed for the live hosts (archives first: "
+            "they cost the target nothing), then crawl, then ask arjun which parameters "
+            "are actually live. A URL without parameters is a page; a URL with parameters "
+            "is a test case."
         ),
-        "tools": ("waybackurls", "gau", "gauplus", "katana", "gospider", "hakrawler"),
+        "tools": ("waybackurls", "gau", "gauplus", "katana", "gospider", "hakrawler", "arjun"),
         "counter": ("urls_all.txt", "Unique URLs"),
     },
     {
-        "key": "params",
-        "round": 8,
-        "title": "Parameter Discovery",
-        "phase": 7,
+        "key": "js",
+        "round": 5,
+        "title": "JavaScript & Secrets",
+        "phase": 8,
         "why": (
-            "A URL without parameters is a page; a URL with parameters is a test case. Hidden-"
-            "parameter discovery turns a few thousand URLs into the handful of endpoints worth "
-            "fuzzing."
+            "Modern apps ship their API surface inside JavaScript. Find the bundles, scan "
+            "them locally first (jsluice, gitleaks, trufflehog), then hand what is left to "
+            "the scanners that re-fetch the web."
         ),
-        "tools": ("arjun", "x8", "qsreplace"),
-        # this round is a slice of phase 7, not the whole phase: never union it
-        "subset": True,
-        "counter": ("params.txt", "Parameterised URLs"),
+        "tools": ("subjs", "jsluice", "gitleaks", "trufflehog", "js-recon", "jsleak", "mantra"),
+        "counter": ("js_files.txt", "JS files"),
     },
     {
         "key": "content",
-        "round": 9,
+        "round": 6,
         "title": "Content & Directory Discovery",
         "phase": 9,
         "why": (
-            "Not everything is linked. Directory and file brute force finds the admin panels, "
-            "backups and staging copies nobody meant to publish."
+            "Not everything is linked. Directory and file brute force finds the admin "
+            "panels, backups and staging copies nobody meant to publish."
         ),
-        "tools": ("feroxbuster", "dirsearch", "bfac"),
+        "tools": ("feroxbuster", "dirsearch", "ffuf", "bfac", "roboxtractor", "github-endpoints"),
         "counter": ("dirs.txt", "Directories"),
     },
     {
         "key": "infra",
-        "round": 10,
-        "title": "Infrastructure, Ports & Takeover",
+        "round": 7,
+        "title": "Infrastructure: ASN, CIDR & PTR",
+        "phase": 3,
+        "why": (
+            "Ownership is the difference between one host and an organisation's whole "
+            "address space. ASN and PTR pivots turn a domain list into IP ranges -- which "
+            "is also the input the port round needs."
+        ),
+        "tools": ("asnmap", "dnsx", "spk", "tldbrute"),
+        "counter": ("infra_ips.txt", "IPs"),
+    },
+    {
+        "key": "ports",
+        "round": 8,
+        "title": "Ports & Services",
         "phase": 11,
         "why": (
-            "The web ports are one view of the target. Ports, services and dangling DNS records "
-            "are how a web finding becomes an infrastructure finding."
+            "The web ports are one view of the target. Ports and service banners are how a "
+            "web finding becomes an infrastructure finding -- and the ports already known "
+            "from live hosts are scanned explicitly, so a host:port target is not missed."
         ),
-        "tools": ("naabu", "nmap", "dnsx", "subzy", "subjack", "cdncheck"),
+        "tools": ("naabu", "nmap"),
         "counter": ("ports_open.txt", "Open ports"),
     },
     {
         "key": "vuln",
-        "round": 11,
+        "round": 9,
         "title": "Automated Vulnerability Scanning",
         "phase": 12,
         "why": (
@@ -174,6 +150,69 @@ ROUNDS: tuple[dict, ...] = (
         ),
         "tools": ("nuclei",),
         "counter": ("nuclei.txt", "Template hits"),
+    },
+    {
+        "key": "takeover",
+        "round": 10,
+        "title": "Subdomain Takeover",
+        "phase": 13,
+        "why": (
+            "A CNAME pointing at a provider nobody claimed is free real estate. The CNAME "
+            "map runs first (one DNS pass, it names the provider), then the checkers; "
+            "reconx reports the dangling record and never registers the resource."
+        ),
+        "tools": ("dnsx", "subzy", "subjack"),
+        "counter": ("takeover_candidates.txt", "Dangling CNAMEs"),
+    },
+    {
+        "key": "source",
+        "round": 11,
+        "title": "Source Code & Secrets",
+        "phase": 10,
+        "why": (
+            "Code that leaked to a public repo often names the internal host, the staging "
+            "key and the API nobody documented. This round hunts the target's own "
+            "footprint in public code."
+        ),
+        "tools": ("gitdorker", "metafinder", "shhgit", "trufflehog"),
+        "counter": ("source_findings.txt", "Findings"),
+    },
+    {
+        "key": "vhost",
+        "round": 12,
+        "title": "Virtual Hosts",
+        "phase": 6,
+        "why": (
+            "One IP, many sites: a vhost that is not in DNS is still reachable with the "
+            "right Host header, and it is often the internal one."
+        ),
+        "tools": ("ffuf", "hosthunter"),
+        "counter": ("vhosts.txt", "Virtual hosts"),
+    },
+    {
+        "key": "origin",
+        "round": 13,
+        "title": "Origin IP & CDN",
+        "phase": 4,
+        "why": (
+            "A CDN in front of the target hides the origin. Favicon hashes, analytics ids "
+            "and CDN checks are the cheapest way to find the address the WAF is protecting."
+        ),
+        "tools": ("favirecon", "httpx", "analyticsrelationships", "cdncheck"),
+        "counter": ("origin_candidates.txt", "Candidates"),
+    },
+    {
+        "key": "attack",
+        "round": 14,
+        "title": "Attack Surface Tools",
+        "phase": 14,
+        "why": (
+            "Recon stops at \"here is the surface\". This round points the class-specific "
+            "tools at the endpoint list -- active, and gated behind explicit consent."
+        ),
+        "tools": ("nuclei-dast",),
+        "counter": ("urls_all.txt", "Endpoints"),
+        "active": True,
     },
 )
 
@@ -185,7 +224,7 @@ DECISIONS: tuple[dict, ...] = (
     {
         "key": "url-scope",
         "title": "Add URL Scope Target",
-        "after_round": 6,
+        "after_round": 3,
         "body": (
             "You now have a list of unique subdomains pointing to live web servers. The next "
             "step is to determine which hosts are in scope and decide which ones to focus your "
@@ -198,7 +237,7 @@ DECISIONS: tuple[dict, ...] = (
     {
         "key": "triage",
         "title": "Triage Before You Report",
-        "after_round": 11,
+        "after_round": 9,
         "body": (
             "Scanning produces leads. A lead is a finding only when you can name the impact and "
             "replay the proof. Sort by reachability first, then by severity, and close the ones "

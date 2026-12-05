@@ -17,25 +17,41 @@ from __future__ import annotations
 import re
 
 # The order each phase invokes its tools today (read from the phase source).
+# The order the code in :mod:`reconx.phases` actually executes each phase's tools in.
+# It is dependency order first (discovery before anything that consumes it, cheap local
+# work before slow network work), frequency-of-yield second. A test in
+# ``tests/test_plan.py`` derives this from the phase source, so the plan the UI shows and
+# the order the engine runs cannot drift apart.
 STEPS: dict[int, tuple[str, ...]] = {
+    # passive sources: broadest first, slowest (amass) last so a budget cut costs the least
     1: ("subfinder", "assetfinder", "crt.sh", "chaos", "findomain", "github-subdomains", "amass"),
+    # brute force first (that is the phase's job), then the resolver-based fallbacks
     2: ("puredns", "massdns", "dnsx", "dnscan", "gungnir", "gotator", "ffuf"),
+    # ASN map before the DNS pass it feeds, keyword search, then TLD expansion
     3: ("asnmap", "spk", "dnsx", "tldbrute"),
-    4: ("favirecon", "httpx", "analyticsrelationships", "cdncheck"),
+    # favicon pivots need the hosts; the favicon fallback and CDN check come after
+    4: ("favirecon", "httpx", "analyticsrelationships", "cdncheck", "favfreak"),
+    # probe, fingerprint what answered, screenshot what is left
     5: ("httpx", "whatweb", "gowitness"),
     6: ("ffuf", "hosthunter"),
+    # archives (cheap, no traffic to the target) then active crawl, alternates, params last
     7: ("waybackurls", "gau", "gauplus", "katana", "gospider", "hakrawler", "arjun"),
-    8: ("subjs", "jsluice", "jsleak", "mantra", "js-recon", "gitleaks", "trufflehog"),
+    # find the files, scan them locally (instant), then the tools that re-fetch the web
+    8: ("subjs", "jsluice", "gitleaks", "trufflehog", "js-recon", "jsleak", "mantra"),
     9: ("feroxbuster", "dirsearch", "ffuf", "bfac", "roboxtractor", "github-endpoints"),
     10: ("gitdorker", "trufflehog", "metafinder", "shhgit"),
     11: ("naabu", "nmap"),
     12: ("nuclei", "sqlmap", "dalfox"),
-    13: ("subzy", "subjack", "dnsx"),
+    # the CNAME map is one DNS pass and narrows what the checkers probe
+    13: ("dnsx", "subzy", "subjack"),
     14: (),
 }
 
-# Phases that can honour a custom order (their tools do not consume one another's output).
-ORDERING_PHASES = (1, 9, 11, 12, 13)
+# Phases whose tools can honour a custom order because they do not consume one another's
+# output. Phases 2, 5, 7, 8 and 14 are chains: 2's permutations need 2's brute force, 5
+# probes what 5 merged, 7's params need 7's crawl, 8's scans need 8's downloads, 14 sweeps
+# one endpoint set.
+ORDERING_PHASES = (1, 3, 4, 6, 9, 10, 11, 12, 13)
 
 # The chain most runs want: everything that makes the next phase possible, nothing that
 # merely adds volume. This is what the "Most useful chain" preset selects.

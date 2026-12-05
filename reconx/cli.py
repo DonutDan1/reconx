@@ -228,10 +228,18 @@ def cmd_doctor(args) -> int:
 
 # --------------------------------------------------------------------- install
 def cmd_update(args) -> int:
-    """Update the framework (git checkout) and/or the tools it drives."""
+    """Update the framework, or the tools — never both by accident.
+
+    These are two different operations with two different risk profiles: the framework is
+    one git pull and an editable install, while tool updates hit the network, may need a
+    token, and can change the behaviour of a scan mid-engagement. Updating one must not
+    silently update the other, so the flag decides the target and the run says which one
+    it did.
+    """
     from . import __version__ as current_version
 
-    tools_only = getattr(args, "tools", False) or getattr(args, "attack", False)
+    tools_only = (getattr(args, "tools", False) or getattr(args, "attack", False)
+                  or bool(getattr(args, "tool", None)))
 
     if not tools_only:
         latest = registry.latest_release()
@@ -264,19 +272,25 @@ def cmd_update(args) -> int:
                 else:
                     subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-e", str(root)])
                 _out("framework updated — restart `reconx serve` if it is running.")
+        _out("")
+        _out("tools were not touched: `reconx update --tools` updates them, "
+             "`reconx selftest` proves the result.")
 
     if getattr(args, "check", False):
+        return 0
+    if not tools_only:
+        # framework only: the tools are a separate command with its own flags and consent
         return 0
 
     attack_only = getattr(args, "attack", False) and not getattr(args, "tools", False)
     keys = list(args.tool) if getattr(args, "tool", None) else None
     plan = registry.plan_update(keys=keys, attack_only=attack_only)
+    _out("")
+    _out("tool update (the framework is untouched — `reconx update` updates it):")
     if not plan:
-        _out("no installed tools to update (install some with `reconx install --missing`).")
+        _out("  no installed tools to update — `reconx install --missing` lists them.")
         return 0
 
-    _out("")
-    _out(f"tools to update: {len(plan)}")
     for entry in plan:
         _out(f"  [{entry['manager']:<7}] {entry['tool']}: {' '.join(entry['argv'])}")
     _out("")
@@ -453,6 +467,51 @@ def cmd_scope(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
+def _repo_root() -> Path:
+    """Where README.md and docs/ live, for a checkout and for an installed package."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent, here.parent.parent, Path.cwd()):
+        if (candidate / "README.md").is_file():
+            return candidate
+    return here
+
+
+def cmd_readme(args) -> int:
+    """The documentation, printed — no pager, no markdown rendering, no network."""
+    root = _repo_root()
+    docs = root / "docs"
+    topic = getattr(args, "topic", None)
+    if getattr(args, "list", False) or topic in ("docs", "list"):
+        print(f"docs in {docs}:")
+        for path in sorted(docs.glob("*.md")):
+            first = ""
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("# "):
+                    first = line[2:].strip()
+                    break
+            print(f"  {path.stem:16} {first}")
+        print("\nreconx readme <topic>   e.g. reconx readme phases")
+        return 0
+
+    if topic:
+        path = docs / f"{topic}.md"
+        if not path.is_file():
+            print(f"no such document: {topic} — `reconx readme --list` shows them all")
+            return 2
+    else:
+        path = root / "README.md"
+        if not path.is_file():
+            print("no README.md next to this installation — `reconx readme --list` shows "
+                  "the documents that are installed")
+            return 2
+    text = path.read_text(encoding="utf-8", errors="replace")
+    width = shutil.get_terminal_size((100, 24)).columns
+    print(f"┌─ {path.name} ".ljust(width, "─"))
+    print(text.rstrip())
+    print("─" * width)
+    return 0
+
+
 def cmd_bot(args) -> int:
     """Start the Discord bot, or exercise its formatting locally."""
     from . import bot as bot_mod
@@ -1049,10 +1108,13 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--jobs", type=int, default=None)
     d.set_defaults(func=cmd_doctor)
 
-    u = sub.add_parser("update", help="update the framework and its tools")
-    u.add_argument("--tools", action="store_true", help="only update recon tools")
-    u.add_argument("--attack", action="store_true", help="only update the attack catalogue")
-    u.add_argument("--tool", action="append", metavar="KEY", help="update one tool (repeatable)")
+    u = sub.add_parser("update", help="update the framework (tools are a separate command)")
+    u.add_argument("--tools", action="store_true",
+                   help="update the recon tools instead of the framework")
+    u.add_argument("--attack", action="store_true",
+                   help="update the attack-catalogue tools instead of the framework")
+    u.add_argument("--tool", action="append", metavar="KEY",
+                   help="update one tool by key (implies --tools)")
     u.add_argument("--check", action="store_true", help="report versions, change nothing")
     u.add_argument("--dry-run", action="store_true", help="print the plan only")
     u.add_argument("--yes", "-y", action="store_true")
@@ -1092,6 +1154,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--eng", default=None)
     s.add_argument("--add", action="append", metavar="HOST|CIDR")
     s.set_defaults(func=cmd_scope)
+
+    rd = sub.add_parser("readme", help="print the README (and the docs it points at)")
+    rd.add_argument("topic", nargs="?", default=None,
+                    help="a docs file to print instead: install, phases, dashboard, "
+                         "workflow, extension, bot, troubleshooting, reference")
+    rd.add_argument("--list", action="store_true", help="list the documents")
+    rd.set_defaults(func=cmd_readme)
 
     bt = sub.add_parser("bot", help="run the Discord bot (one target in, reports per phase)")
     bt.add_argument("--config", default=None, help="path to bot.json (default ~/.config/reconx/bot.json)")

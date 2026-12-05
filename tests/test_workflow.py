@@ -49,7 +49,7 @@ class TestWorkflowShape(unittest.TestCase):
         for spec in workflow.ROUNDS:
             for key in spec["tools"]:
                 with self.subTest(round=spec["key"], tool=key):
-                    self.assertIsNotNone(registry.get(key),
+                    self.assertIsNotNone(registry.get(workflow.ALIASES.get(key, key)),
                                          f"round {spec['key']} names unknown tool {key}")
 
     def test_rounds_are_numbered_in_order(self):
@@ -122,7 +122,7 @@ class TestWorkflowBuild(unittest.TestCase):
         write_lines(self.eng.artifact("urls_all.txt"), ["https://a.example.com/x?q=1"] * 3)
         data = workflow.build(self.eng)
         by_key = {round_["key"]: round_ for round_ in data["rounds"]}
-        self.assertEqual(by_key["consolidate1"]["counter"]["value"], 2)   # blank lines ignored
+        self.assertEqual(by_key["alive"]["counter"]["value"], 2)   # blank lines ignored
         self.assertEqual(by_key["urls"]["counter"]["value"], 3)
 
     def test_missing_artifacts_count_zero_and_the_round_is_not_done(self):

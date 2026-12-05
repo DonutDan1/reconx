@@ -758,6 +758,19 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
 .catchip.on{color:var(--accent);border-color:var(--accent);background:var(--accent-dim)}
 .catchip.on b{color:var(--accent)}
 #shotsCatDel{white-space:nowrap;font-size:11px}
+.sectbar{display:flex;gap:4px;background:var(--surface);padding:3px;border-radius:9px}
+.sectbar button{background:none;border:0;color:var(--muted);font:500 12.5px var(--sans);
+  padding:6px 12px;border-radius:7px;cursor:pointer}
+.sectbar button b{color:var(--faint);font:600 10.5px var(--mono);margin-left:4px}
+.sectbar button.on{background:var(--surface3);color:var(--text)}
+.sectbar button.on b{color:var(--accent)}
+.sectpane{min-height:200px}
+table.ftab{width:100%;border-collapse:collapse;font-size:12px}
+table.ftab th{text-align:left;font:600 10.5px var(--mono);letter-spacing:.08em;
+  text-transform:uppercase;color:var(--faint);padding:6px 8px;border-bottom:1px solid var(--line)}
+table.ftab td{padding:6px 8px;border-bottom:1px solid #161d26;vertical-align:top}
+table.ftab td.mono{font-family:var(--mono);font-size:11.5px;word-break:break-all}
+table.ftab tr:hover td{background:#0f151c}
 .chip-s{font:600 9.5px var(--mono);padding:2px 5px;border-radius:4px;border:1px solid var(--line);
   color:var(--muted)}
 .chip-s.s2{color:#8ee7b8;border-color:#1c4a3a}
@@ -938,8 +951,8 @@ details.acc.card > *:not(summary){margin-top:10px}
       <option value="normal">normal</option>
       <option value="aggressive">aggressive</option>
     </select>
-    <button id="btn-passive">Passive</button>
-    <button id="btn-recon" class="primary">Recon</button>
+    <button id="btn-recon" class="primary"
+            title="every passive phase, in workflow order">Recon</button>
     <button id="btn-active" class="warn">Active</button>
     <button id="btn-all" class="warn" title="every phase, in order">Run all</button>
     <button id="btn-stop" class="danger" style="display:none" title="cancel the running phase">■ Stop</button>
@@ -1014,9 +1027,18 @@ details.acc.card > *:not(summary){margin-top:10px}
 
   <!-- ============ ARTIFACTS ============ -->
   <section class="view" id="view-shots">
+    <div class="row" style="gap:6px;margin-bottom:12px">
+      <div class="sectbar" id="metaSect">
+        <button data-sect="captures" class="on">Captures</button>
+        <button data-sect="params">Parameters <b id="cntParams">0</b></button>
+        <button data-sect="secrets">Secrets <b id="cntSecrets">0</b></button>
+        <button data-sect="other">Other metadata <b id="cntOther">0</b></button>
+      </div>
+    </div>
+    <div id="sectCaptures">
     <div class="shots-head">
       <div>
-        <h1 style="margin:0;font:600 17px var(--sans)">Metadata — gowitness captures</h1>
+        <h1 style="margin:0;font:600 17px var(--sans)">Captures</h1>
         <p class="small" id="shotsSub" style="margin:4px 0 0;color:var(--faint)">loading…</p>
       </div>
       <div class="row" style="margin-left:auto;gap:8px">
@@ -1033,6 +1055,26 @@ details.acc.card > *:not(summary){margin-top:10px}
       <aside class="shots-detail" id="shotsDetail">
         <div class="small" style="color:var(--faint)">Pick a capture to see its metadata.</div>
       </aside>
+    </div>
+    </div>
+    <div id="sectParams" class="sectpane" style="display:none">
+      <div class="row" style="gap:8px;margin-bottom:10px">
+        <input id="paramQ" placeholder="filter endpoint or parameter…" style="min-width:280px">
+        <div id="paramCats" class="catbar"></div>
+      </div>
+      <table class="ftab" id="paramTable"></table>
+    </div>
+    <div id="sectSecrets" class="sectpane" style="display:none">
+      <p class="small" style="color:var(--faint);margin:0 0 10px">
+        Values are redacted: enough to recognise a key, never enough to use one.</p>
+      <div class="row" style="gap:8px;margin-bottom:10px">
+        <input id="secretQ" placeholder="filter rule, file or value…" style="min-width:280px">
+        <div id="secretCats" class="catbar"></div>
+      </div>
+      <table class="ftab" id="secretTable"></table>
+    </div>
+    <div id="sectOther" class="sectpane" style="display:none">
+      <table class="ftab" id="otherTable"></table>
     </div>
   </section>
 
@@ -1496,7 +1538,7 @@ function showView(v){
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
   if(v==='notes') notesLoad();
-  if(v==='shots'){ shotsInit(); shotsLoad(false); }
+  if(v==='shots'){ shotsInit(); shotsLoad(false); findingsLoad(); }
   history.replaceState(null,'','#'+(v==='home'?'overview':v));
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>showView(b.dataset.view));
@@ -1776,6 +1818,81 @@ async function shotDelete(name, ev){
   document.getElementById('shotsDetail').innerHTML='<div class="small" style="color:var(--faint)">Pick a capture to see its metadata.</div>';
   shotsState.current=null; shotsLoad(false);
 }
+
+/* ---- Metadata sections: captures (above) plus parameters, secrets, other ------ */
+const findState={params:[],paramCats:{},paramFilter:'',secrets:[],secretCats:{},secretFilter:'',
+  other:[],sect:'captures',loaded:false};
+async function findingsLoad(){
+  const d=await api('/api/findings?eng='+encodeURIComponent(state.eng||''));
+  if(!d||!d.ok) return;
+  findState.params=d.params||[]; findState.paramCats=d.param_categories||{};
+  findState.secrets=d.secrets||[]; findState.secretCats=d.secret_categories||{};
+  findState.other=d.other||[]; findState.loaded=true;
+  document.getElementById('cntParams').textContent=(d.counts&&d.counts.params)||0;
+  document.getElementById('cntSecrets').textContent=(d.counts&&d.counts.secrets)||0;
+  document.getElementById('cntOther').textContent=(d.counts&&d.counts.other)||0;
+  findingsRender();
+}
+function findingCats(box,cats,current,onPick){
+  const order=Object.keys(cats);
+  box.innerHTML=[['','all',Object.values(cats).reduce((a,b)=>a+b,0)],
+    ...order.map(k=>[k,k,cats[k]])]
+    .map(([k,l,n])=>`<button class="catchip${current===k?' on':''}" data-cat="${esc(k)}">${esc(l)} <b>${n}</b></button>`).join('');
+  box.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>onPick(b.dataset.cat||''));
+}
+function findingsRender(){
+  // parameters
+  const pq=findState.paramFilter.toLowerCase();
+  const prows=findState.params.filter(r=>!pq||
+    (r.url+' '+r.names.join(' ')).toLowerCase().includes(pq));
+  findingCats(document.getElementById('paramCats'),findState.paramCats,
+    findState.paramHost||'',(v)=>{findState.paramHost=v;findingsRender();});
+  document.getElementById('paramTable').innerHTML=
+    '<thead><tr><th>Endpoint</th><th>Parameters</th><th>Found by</th></tr></thead><tbody>'+
+    (prows.length?prows.slice(0,400).map(r=>`<tr><td class="mono">${esc(r.url)}</td>
+      <td>${r.names.map(n=>`<span class="chip-s">${esc(n)}</span>`).join(' ')||'—'}</td>
+      <td class="small">${esc((r.sources||[]).join(', '))}</td></tr>`).join('')
+     :'<tr><td colspan="3" class="small" style="color:var(--faint)">no parameterised endpoints yet — run phase 7</td></tr>')+
+    '</tbody>';
+  // secrets
+  const sq=findState.secretFilter.toLowerCase();
+  const srows=findState.secrets.filter(r=>!sq||
+    (r.rule+' '+r.source+' '+r.value).toLowerCase().includes(sq));
+  findingCats(document.getElementById('secretCats'),findState.secretCats,
+    findState.secretRule||'',(v)=>{findState.secretRule=v;findingsRender();});
+  document.getElementById('secretTable').innerHTML=
+    '<thead><tr><th>Rule</th><th>Source</th><th>Value</th><th>Severity</th></tr></thead><tbody>'+
+    (srows.length?srows.slice(0,400).map(r=>`<tr><td>${esc(r.rule)}</td>
+      <td class="mono small">${esc(r.source)}</td><td class="mono">${esc(r.value)}</td>
+      <td><span class="chip-s ${r.severity==='critical'?'s5':r.severity==='high'?'s4':''}">${esc(r.severity)}</span></td></tr>`).join('')
+     :'<tr><td colspan="4" class="small" style="color:var(--faint)">no secrets found yet — run phase 8</td></tr>')+
+    '</tbody>';
+  // other
+  document.getElementById('otherTable').innerHTML=
+    '<thead><tr><th>Artifact</th><th>What it is</th><th>Phase</th><th>Lines</th><th>Size</th></tr></thead><tbody>'+
+    (findState.other.length?findState.other.map(r=>`<tr><td class="mono">${esc(r.artifact)}</td>
+      <td class="small">${esc(r.note)}</td><td>${r.phase??'—'}</td>
+      <td>${(r.lines||0).toLocaleString()}</td><td class="small">${sizeFmt(r.bytes)}</td></tr>`).join('')
+     :'<tr><td colspan="5" class="small" style="color:var(--faint)">nothing yet</td></tr>')+
+    '</tbody>';
+}
+function sizeFmt(b){b=b||0;const u=['B','KB','MB','GB'];let i=0;while(b>=1024&&i<u.length-1){b/=1024;i++;}
+  return (i?b.toFixed(1):b)+' '+u[i];}
+function metaSect(which){
+  findState.sect=which;
+  document.querySelectorAll('#metaSect button').forEach(b=>b.classList.toggle('on',b.dataset.sect===which));
+  for(const [sect,id] of [['captures','sectCaptures'],['params','sectParams'],
+                          ['secrets','sectSecrets'],['other','sectOther']]){
+    const el=document.getElementById(id);
+    if(el) el.style.display = sect===which?'':'none';
+  }
+  if(which!=='captures'&&!findState.loaded) findingsLoad();
+}
+document.querySelectorAll('#metaSect button').forEach(b=>b.onclick=()=>metaSect(b.dataset.sect));
+const _pq=document.getElementById('paramQ');
+if(_pq) _pq.oninput=()=>{findState.paramFilter=_pq.value;findingsRender();};
+const _sq=document.getElementById('secretQ');
+if(_sq) _sq.oninput=()=>{findState.secretFilter=_sq.value;findingsRender();};
 
 async function shotsLoad(more){
   if(!state.eng){document.getElementById('shotsGrid').innerHTML='<div class="small">no engagement selected</div>';return;}
@@ -2077,12 +2194,14 @@ async function runPhases(list,allowActive,deep){
   }catch(e){toast(String(e.message||e))}
 }
 function runPhase(n){
-  const gated=[2,6,9,11,12].includes(n);
+  const gated=!!(phasesCache.find(p=>p.id===n)||{}).active;
   if(gated && !confirm('Phase '+n+' sends bruteforce/scan traffic to the target. Continue?')) return;
   runPhases([n],gated);
 }
-$('#btn-passive').onclick=()=>runPhases([1,3,4,10],false);
-$('#btn-recon').onclick=()=>runPhases([1,3,4,5,7,8,10,13],false);
+// both run sets come from the phase table, so they cannot drift from what exists
+const passiveIds=()=>phasesCache.filter(p=>!p.active).map(p=>p.id);
+const activeIds=()=>phasesCache.filter(p=>p.active).map(p=>p.id);
+$('#btn-recon').onclick=()=>runPhases(passiveIds(),false);
 $('#btn-stop').onclick=async()=>{
   if(!confirm('Stop the running phase? The current tool is terminated and the run ends.')) return;
   const b=$('#btn-stop'); b.disabled=true; b.textContent='Stopping…';
@@ -2094,7 +2213,7 @@ $('#btn-stop').onclick=async()=>{
 };
 $('#btn-active').onclick=()=>{
   if(confirm('Active phases brute-force and scan the target. Scope is enforced, but only run this where you may test.'))
-    runPhases(phasesCache.filter(p=>p.active).map(p=>p.id),true);
+    runPhases(activeIds(),true);
 };
 $('#btn-all').onclick=()=>{
   if(!confirm('Run every phase (1-'+phasesCache.length+') on this project?\n\n'
@@ -3098,7 +3217,7 @@ async function refresh(first){
   // and once more when it ends, or a finished tool keeps showing "pending".
   if(state.view==='workflow' && (busy || busy!==wasBusy)) loadWorkflow();
   wasBusy=busy;
-  ['#btn-recon','#btn-passive','#btn-active','#btn-all'].forEach(sel=>{const el=$(sel); if(el) el.disabled=busy});
+  ['#btn-recon','#btn-active','#btn-all','#btn-stop'].forEach(sel=>{const el=$(sel); if(el) el.disabled=busy});
   const stopBtn=$('#btn-stop');
   stopBtn.style.display=busy?'':'none';
   stopBtn.disabled=stopping;
@@ -3659,6 +3778,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/plan":
             return self._json({"ok": True, **plan_mod.summary(),
                                "plan": plan_mod.load()})
+        if path == "/api/findings":
+            from . import findings as findings_mod
+            eng = _selected_eng(self.base, qs.get("eng", [""])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            data = findings_mod.summary(eng)
+            kind = (qs.get("kind", [""])[0] or "").lower()
+            if kind in ("secrets", "params", "other"):
+                data = {"ok": True, "kind": kind, "rows": data[kind],
+                        "categories": data.get(f"{kind[:-1] if kind != 'other' else 'other'}_categories") or {},
+                        "count": data["counts"].get(kind, 0)}
+            return self._json({"ok": True, **data})
         if path == "/api/shots":
             eng = _selected_eng(self.base, qs.get("eng", [None])[0],
                                 owner=user.get("owner") or user["username"])
@@ -4437,13 +4569,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _phases_in_workflow_order() -> list[dict]:
-    """Phases in numeric order, 1..n, each carrying the round(s) it backs.
+    """Phases in the order the engine runs them, each carrying the round it backs.
 
-    Overview reads like the phase list a human expects (1, 2, 3, …) while still naming the
-    workflow round on every card. Rounds themselves are also strictly ascending; the two
-    views differ only in unit, never in order.
+    Overview and Workflow describe the same list in the same order; the engine's
+    ``_canonical_order`` is the single source of that order, so a card can never promise a
+    sequence the run would not follow.
     """
-    return [_phase_with_rounds(n) for n in sorted(phases_mod.PHASES)]
+    from . import engine as engine_mod
+
+    ordered = engine_mod._canonical_order(sorted(phases_mod.PHASES))
+    return [_phase_with_rounds(n) for n in ordered]
 
 
 def _phase_with_rounds(number: int) -> dict:

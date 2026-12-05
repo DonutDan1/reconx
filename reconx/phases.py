@@ -165,6 +165,7 @@ class Ctx:
         name = label or os.path.basename(str(make_argv(60)[0]))
         result = None
         done = 0
+        empty_failures = 0
         for number, batch in enumerate(batches, start=1):
             if self.runner.cancelled():
                 raise RunCancelled()
@@ -180,9 +181,19 @@ class Ctx:
             result = self.run(make_argv(per), out, timeout=per, append=(number > 1))
             state = getattr(result, "state", "ok")
             done += len(batch)
-            if state in ("timeout", "capped", "killed"):
+            if state in ("timeout", "capped", "killed", "failed"):
                 self.note(f"{name}: batch {number} of {len(batches)} {state} — "
                           f"kept {getattr(result, 'lines', 0)} line(s) from it")
+                # A tool that dies immediately will die on every batch; stop after two
+                # empty failures rather than walking the whole list.
+                if not getattr(result, "lines", 0):
+                    empty_failures += 1
+                    if empty_failures >= 2:
+                        self.note(f"{name}: two batches failed with no output — stopping "
+                                  f"after {done} of {len(items)} inputs")
+                        break
+                else:
+                    empty_failures = 0
         self.path(".chunk_in.txt").unlink(missing_ok=True)
         if done < len(items):
             self.note(f"{name}: covered {done} of {len(items)} inputs")
@@ -249,6 +260,24 @@ class Ctx:
             self.note(f"no {kind} wordlist found — phase degraded (see `reconx wordlists`)")
         return path
 
+    def probe_targets(self, hosts: list[str]) -> list[str]:
+        """Hosts as an HTTP prober should receive them, with the target's ports kept.
+
+        ``reconx init -d 10.0.0.5:8443`` normalises the domain to ``10.0.0.5``; probing
+        the bare host then only ever touches 80/443 and the host:port target looked dead.
+        """
+        ports = [int(p) for p in (self.eng.meta.get("ports") or []) if str(p).isdigit()]
+        if not ports or not hosts:
+            return hosts
+        out: list[str] = []
+        for host in hosts:
+            bare = "://" not in host and not re.search(r":\d{1,5}(?:/|$)", host)
+            if not bare:
+                out.append(host)
+                continue
+            out.extend(f"{host}:{port}" for port in ports[:4])
+        return out
+
     def hosts(self, name: str, cap: int | None = None) -> list[str]:
         path = self.path(name)
         hosts = read_lines(path, limit=cap)
@@ -314,7 +343,14 @@ class Ctx:
             self.attempted.append(" ".join(str(part) for part in argv))
         result = self.runner.run(argv, out, **kw)
         state = getattr(result, "state", "ok")
-        if not fallback or state in ("ok", "empty", "stopped", "skipped"):
+        # A fallback is only relevant when the primary produced nothing: if it scanned
+        # half the hosts before timing out, that half is coverage, and re-scanning it with
+        # another tool doubles the traffic for the same answer.
+        if not fallback or state in ("ok", "empty", "stopped", "skipped", "window"):
+            return result
+        if getattr(result, "lines", 0):
+            self.note(f"{os.path.basename(argv[0])} {state} after {result.lines} line(s) — "
+                      "keeping them instead of re-running with a fallback")
             return result
         self.note(f"{os.path.basename(argv[0])} {state} (rc {getattr(result, 'returncode', '?')}) — trying fallback")
         for alt in fallback:
@@ -845,13 +881,25 @@ def phase5_alive(ctx: Ctx) -> dict:
     ctx.merge(["subs_passive.txt", "subs_active.txt", "ptr_domains.txt",
                "origin_candidates.txt", "alive.txt"], "subs_all.txt")
     all_hosts = ctx.hosts("subs_all.txt")
+    if not all_hosts:
+        # An IP (or CIDR) target has no subdomains to scrape: phase 1 finds nothing and
+        # every later phase then reported "no hosts to probe", so `-d 10.0.0.5:8443`
+        # never scanned anything. Seed the probe list with the address itself.
+        seeds = [entry for entry in ctx.scope.entries
+                 if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?", entry)]
+        if not seeds and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ctx.domain):
+            seeds = [ctx.domain]
+        if seeds:
+            all_hosts = seeds[:1] if "/" in seeds[0] else seeds
+            write_lines(ctx.path("subs_all.txt"), all_hosts)
+            ctx.note(f"no subdomains for an address target — probing {all_hosts[0]} directly")
     write_lines(ctx.path("subs_all.txt"), all_hosts)
     produced.append("subs_all.txt")
     if not all_hosts:
         return {"count": 0, "artifacts": produced, "tools": [],
                 "notes": ["no hosts to probe — run phase 1 first"] + list(ctx.notes)}
 
-    targets = all_hosts[: ctx.caps["httpx_hosts"]]
+    targets = ctx.probe_targets(all_hosts[: ctx.caps["httpx_hosts"]])
     write_lines(ctx.path(".httpx_in.txt"), targets)
     if ctx.on("httpx"):
         ctx.run(["httpx", "-silent", "-status-code", "-content-length", "-web-server",
@@ -1277,36 +1325,6 @@ def phase8_js(ctx: Ctx) -> dict:
                 produced.append(artifact)
         used.append(f"jsluice ({len(js_files_local)} files)")
 
-    if ctx.on("jsleak"):
-        # jsleak re-fetches every URL it is given; 80 URLs at 5 workers took six
-        # minutes, and jsluice already had the local copies.
-        write_lines(ctx.path(".jsleak_in.txt"), js_urls[: min(limit, 20)])
-        ctx.run(["jsleak", "-s", "-l", "-k", "-c", str(max(5, prof.katana_concurrency))],
-                "js_jsleak.txt", stdin_path=ctx.path(".jsleak_in.txt"), timeout=300)
-        ctx.path(".jsleak_in.txt").unlink(missing_ok=True)
-        if not ctx.dry_run and ctx.path("js_jsleak.txt").exists():
-            produced.append("js_jsleak.txt"); used.append("jsleak")
-
-    if ctx.on("mantra"):
-        ctx.run(["mantra"], "js_mantra.txt", stdin_path=js_in, timeout=900)
-        produced.append("js_mantra.txt"); used.append("mantra")
-
-    # Source maps: cheap, high value when present.
-    maps = [u for u in js_urls[:limit] if u.endswith(".js")]
-    if maps and ctx.on("curl"):
-        map_hits = []
-        for url in maps[:40]:
-            candidate = url + ".map"
-            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate)[-120:]
-            res = ctx.run(["curl", "-fsSL", "--max-time", "10", "--max-filesize", "5000000",
-                           "-o", str(dl_dir / safe), candidate], None, timeout=20)
-            if res.ok:
-                map_hits.append(candidate)
-        write_lines(ctx.path("js_sourcemaps.txt"), map_hits)
-        if map_hits:
-            produced.append("js_sourcemaps.txt")
-            ctx.note(f"{len(map_hits)} source maps reachable — recover source with `sourcesContent`")
-
     # Regex sweep over everything downloaded, plus the skill-exported secrets file.
     secrets: list[str] = []
     files = [dl_dir / f.name for f in dl_dir.glob("*.js")][:limit] if dl_dir.exists() else []
@@ -1352,6 +1370,21 @@ def phase8_js(ctx: Ctx) -> dict:
             produced.append("secrets_gitleaks.json")
         used.append(f"gitleaks ({len(gitleaks_hits)})")
 
+    if files and ctx.on("trufflehog"):
+        ctx.run(["trufflehog", "filesystem", str(dl_dir), "--no-update", "--json",
+                 "--concurrency", str(max(1, prof.katana_concurrency // 2))],
+                "secrets_trufflehog.jsonl", timeout=1800)
+        if ctx.path("secrets_trufflehog.jsonl").exists():
+            produced.append("secrets_trufflehog.jsonl"); used.append("trufflehog")
+            secrets += parse_trufflehog(ctx.path("secrets_trufflehog.jsonl"))
+
+    # One file, every scanner: the sweep, jsluice, jsleak, gitleaks, js-recon, trufflehog
+    all_secrets = sorted(set(secrets))
+    ctx.write("secrets.txt", all_secrets)
+    produced.append("secrets.txt")
+    if all_secrets:
+        ctx.note(f"{len(all_secrets)} secret candidates across the JS bundle — "
+                 "confirm each in the file at the reported line before reporting")
     if files and ctx.on("js-recon"):
         # all-in-one: strings, endpoints and secret leads from the same directory.
         # js-recon masks secret values in its output, so these are leads to confirm,
@@ -1370,21 +1403,39 @@ def phase8_js(ctx: Ctx) -> dict:
             secrets += leads
         used.append(f"js-recon ({len(endpoints)} URLs, {len(paths)} paths, {len(leads)} leads)")
 
-    if files and ctx.on("trufflehog"):
-        ctx.run(["trufflehog", "filesystem", str(dl_dir), "--no-update", "--json",
-                 "--concurrency", str(max(1, prof.katana_concurrency // 2))],
-                "secrets_trufflehog.jsonl", timeout=1800)
-        if ctx.path("secrets_trufflehog.jsonl").exists():
-            produced.append("secrets_trufflehog.jsonl"); used.append("trufflehog")
-            secrets += parse_trufflehog(ctx.path("secrets_trufflehog.jsonl"))
+    # Remote scanners last: they re-fetch every URL and take minutes each, so when
+    # the phase budget runs out it should be these that are dropped, not the local
+    # sweeps that already have the files on disk.
+    if ctx.on("jsleak"):
+        # jsleak re-fetches every URL it is given; 80 URLs at 5 workers took six
+        # minutes, and jsluice already had the local copies.
+        write_lines(ctx.path(".jsleak_in.txt"), js_urls[: min(limit, 20)])
+        ctx.run(["jsleak", "-s", "-l", "-k", "-c", str(max(5, prof.katana_concurrency))],
+                "js_jsleak.txt", stdin_path=ctx.path(".jsleak_in.txt"), timeout=300)
+        ctx.path(".jsleak_in.txt").unlink(missing_ok=True)
+        if not ctx.dry_run and ctx.path("js_jsleak.txt").exists():
+            produced.append("js_jsleak.txt"); used.append("jsleak")
 
-    # One file, every scanner: the sweep, jsluice, jsleak, gitleaks, js-recon, trufflehog
-    all_secrets = sorted(set(secrets))
-    ctx.write("secrets.txt", all_secrets)
-    produced.append("secrets.txt")
-    if all_secrets:
-        ctx.note(f"{len(all_secrets)} secret candidates across the JS bundle — "
-                 "confirm each in the file at the reported line before reporting")
+    if ctx.on("mantra"):
+        ctx.run(["mantra"], "js_mantra.txt", stdin_path=js_in, timeout=900)
+        produced.append("js_mantra.txt"); used.append("mantra")
+
+    # Source maps: cheap, high value when present.
+    maps = [u for u in js_urls[:limit] if u.endswith(".js")]
+    if maps and ctx.on("curl"):
+        map_hits = []
+        for url in maps[:40]:
+            candidate = url + ".map"
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate)[-120:]
+            res = ctx.run(["curl", "-fsSL", "--max-time", "10", "--max-filesize", "5000000",
+                           "-o", str(dl_dir / safe), candidate], None, timeout=20)
+            if res.ok:
+                map_hits.append(candidate)
+        write_lines(ctx.path("js_sourcemaps.txt"), map_hits)
+        if map_hits:
+            produced.append("js_sourcemaps.txt")
+            ctx.note(f"{len(map_hits)} source maps reachable — recover source with `sourcesContent`")
+
     return {"count": len(all_secrets), "artifacts": produced, "tools": used,
             "notes": list(ctx.notes)}
 
@@ -1619,15 +1670,36 @@ def phase11_ports(ctx: Ctx) -> dict:
 
     targets = ips[: ctx.caps["ports_ips"]]
     write_lines(ctx.path(".naabu_in.txt"), targets)
+
+    # Host:port targets: the port that made the host interesting is usually not in the
+    # top 1000, so `-top-ports 1000 -exclude-ports 80,443` quietly scanned everything
+    # except the service we knew about. Carry the known ports into the scan explicitly.
+    known_ports: set[int] = set()
+    for line in read_lines(ctx.path("alive.txt"), limit=5000):
+        for match in re.finditer(r":(\d{2,5})(?:/|$)", line):
+            port = int(match.group(1))
+            if 0 < port <= 65535:
+                known_ports.add(port)
+    for line in read_lines(ctx.path("ports_open.txt"), limit=2000):
+        for match in re.finditer(r":(\d{2,5})", line):
+            known_ports.add(int(match.group(1)))
+    extra_ports = sorted(p for p in known_ports if p not in (80, 443))
+    if extra_ports:
+        ctx.note(f"ports: scanning {len(extra_ports)} known port(s) from live hosts "
+                 f"({', '.join(map(str, extra_ports[:8]))}"
+                 f"{'…' if len(extra_ports) > 8 else ''}) alongside the top 1000")
+    port_args = (["-p", ",".join(map(str, extra_ports))] if extra_ports else [])
+
     if ctx.on("naabu"):
         ctx.run(["naabu", "-list", str(ctx.path(".naabu_in.txt")), "-top-ports", "1000",
-                 "-exclude-ports", "80,443", "-rate", str(prof.naabu_rate),
+                 *port_args, "-exclude-ports", "80,443", "-rate", str(prof.naabu_rate),
                  "-silent", "-no-color"],
                 "ports_open.txt", timeout=2400)
         produced.append("ports_open.txt"); used.append("naabu")
     else:
         ctx.note("naabu missing — falling back to nmap top-100")
-        ctx.run(["nmap", "-Pn", "-T3", "--top-ports", "100", "-iL",
+        nmap_ports = ["-p", ",".join(map(str, extra_ports))] if extra_ports else []
+        ctx.run(["nmap", "-Pn", "-T3", "--top-ports", "100", *nmap_ports, "-iL",
                  str(ctx.path(".naabu_in.txt")), "-oG", str(ctx.path("ports_open.txt"))],
                 None, timeout=2400)
         produced.append("ports_open.txt"); used.append("nmap")
@@ -1753,16 +1825,19 @@ def phase13_takeover(ctx: Ctx) -> dict:
                 "notes": ["no subdomains — run phases 1-2 first"]}
 
     write_lines(ctx.path(".subs_all_in.txt"), subs)
+    # CNAME first: it is one DNS pass, it names the provider we are looking for, and it
+    # narrows what the checkers below have to probe. It used to run after a 30-minute
+    # subzy sweep, so a phase that ran out of budget never produced it at all.
+    if ctx.on("dnsx"):
+        ctx.run(["dnsx", "-cname", "-silent", "-resp", "-t", str(ctx.gov.profile.httpx_threads)],
+                "dns_cnames.txt", stdin_path=ctx.path(".subs_all_in.txt"), timeout=600)
+        produced.append("dns_cnames.txt"); used.append("dnsx -cname")
+
     if ctx.on("subzy"):
         ctx.run(["subzy", "run", "--targets", str(ctx.path(".subs_all_in.txt")),
                  "--hide_fails", "--vuln", "--concurrency", "10"],
-                "takeover_subzy.txt", timeout=1800)
+                "takeover_subzy.txt", timeout=900)
         produced.append("takeover_subzy.txt"); used.append("subzy")
-
-    if ctx.on("dnsx"):
-        ctx.run(["dnsx", "-cname", "-silent", "-resp", "-t", str(ctx.gov.profile.httpx_threads)],
-                "dns_cnames.txt", stdin_path=ctx.path(".subs_all_in.txt"), timeout=1200)
-        produced.append("dns_cnames.txt"); used.append("dnsx -cname")
     ctx.path(".subs_all_in.txt").unlink(missing_ok=True)
 
     # Fingerprint known dangling providers from the CNAME dump.

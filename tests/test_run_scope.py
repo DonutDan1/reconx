@@ -49,11 +49,15 @@ class TestRunScope(unittest.TestCase):
         self.assertEqual(started, [9])
         self.assertEqual(self.calls, [9])
 
-    def test_run_all_runs_every_phase_in_order(self):
+    def test_run_all_runs_every_phase_in_workflow_order(self):
+        from reconx import engine
+
         numbers = sorted(phases.PHASES)
         eng, started = self._run(numbers)
-        self.assertEqual(started, numbers)
-        self.assertEqual(self.calls, numbers)
+        expected = engine._canonical_order(numbers)
+        self.assertEqual(started, expected)
+        self.assertEqual(self.calls, expected)
+        self.assertEqual(sorted(self.calls), numbers, "no phase may be dropped")
 
     def test_other_phases_are_not_marked_running(self):
         eng, _ = self._run([9])

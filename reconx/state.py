@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import re
 import time
@@ -34,6 +35,11 @@ class Engagement:
                extra_scope: list[str] | None = None,
                owner: str = "local") -> "Engagement":
         dom = scope_mod.normalise(domain)
+        # keep the ports the target was given with: `reconx init -d 10.0.0.5:8443` used to
+        # normalise to 10.0.0.5 and every later phase then probed 80/443, so a host:port
+        # target "did not work" even though everything reported success
+        ports = [int(m) for m in re.findall(r":(\d{2,5})(?:/|$)", domain or "")
+                 if 0 < int(m) <= 65535]
         name = name or slugify(dom)
         root = Path(base) / slugify(name)
         root.mkdir(parents=True, exist_ok=True)
@@ -44,7 +50,7 @@ class Engagement:
             sc.add(entry)
         eng = cls(root=root, domain=dom, name=slugify(name), scope=sc,
                   meta={"phases": {}, "profile": None, "active": False, "notes": [],
-                        "owner": (owner or "local").lower()})
+                        "owner": (owner or "local").lower(), "ports": ports})
         eng.save_scope()
         eng.save()
         return eng
