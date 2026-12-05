@@ -137,6 +137,7 @@ class Ctx:
     opts: dict = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     phase: int | None = None
+    attempted: list[str] = field(default_factory=list)
     started: float = field(default_factory=time.time)
 
     # ------------------------------------------------------------------ helpers
@@ -249,6 +250,8 @@ class Ctx:
         """
         if self.runner.cancelled():
             raise RunCancelled()
+        if argv:
+            self.attempted.append(" ".join(str(part) for part in argv))
         result = self.runner.run(argv, out, **kw)
         state = getattr(result, "state", "ok")
         if not fallback or state in ("ok", "empty", "stopped", "skipped"):
@@ -459,21 +462,34 @@ def phase1_passive(ctx: Ctx) -> dict:
     used.append(f"CT ({ct_source or 'none'})")
     ctx.path("subs_crtsh_raw.json").unlink(missing_ok=True)
 
-    if ctx.on("chaos") and os.environ.get("PDCP_API_KEY"):
-        ctx.run(["chaos", "-d", dom, "-silent"], "subs_chaos.txt", timeout=180)
+    if ctx.on("chaos"):
+        # no key check up front: chaos fails on its own and the failure is reported,
+        # which is the difference between "skipped" and "tried and needs a key"
+        res = ctx.run(["chaos", "-d", dom, "-silent"], "subs_chaos.txt", timeout=180)
         produced.append("subs_chaos.txt"); used.append("chaos")
+        if getattr(res, "state", "") in ("failed", "needs-key", "empty"):
+            ctx.note("chaos produced nothing — it needs PDCP_API_KEY "
+                     "(Settings → API keys); the other sources still cover this round")
 
     if ctx.on("findomain"):
         ctx.run(["findomain", "-t", dom, "-q"], "subs_findomain.txt", timeout=300)
         produced.append("subs_findomain.txt"); used.append("findomain")
 
-    if ctx.on("github-subdomains") and os.environ.get("GITHUB_TOKEN"):
-        ctx.run(["github-subdomains", "-d", dom, "-t", os.environ["GITHUB_TOKEN"]],
-                "subs_github.txt", timeout=300)
+    if ctx.on("github-subdomains"):
+        token = os.environ.get("GITHUB_TOKEN", "")
+        argv = ["github-subdomains", "-d", dom, "-silent"]
+        if token:
+            argv += ["-t", token]
+        res = ctx.run(argv, "subs_github.txt", timeout=300)
         produced.append("subs_github.txt"); used.append("github-subdomains")
+        if getattr(res, "state", "") in ("failed", "needs-key", "empty") and not token:
+            ctx.note("github-subdomains produced nothing — it needs GITHUB_TOKEN "
+                     "(Settings → API keys) to search code")
 
-    if ctx.deep and ctx.on("amass"):
-        ctx.run(["amass", "enum", "-d", dom, "-silent"], "subs_amass.txt", timeout=1800)
+    if ctx.on("amass"):
+        # amass is slow but it is part of the round: bounded, always attempted
+        ctx.run(["amass", "enum", "-d", dom, "-silent", "-timeout", "10"],
+                "subs_amass.txt", timeout=900)
         produced.append("subs_amass.txt"); used.append("amass")
 
     total = ctx.merge(produced, "subs_passive.txt")
@@ -502,6 +518,7 @@ def phase2_active(ctx: Ctx) -> dict:
         ctx.run(["puredns", "bruteforce", str(wl), dom, "-r", str(resolvers), "-q",
                  "--rate-limit", str(prof.httpx_threads * 30)],
                 "subs_puredns.txt", timeout=1800)
+        ctx.attempted.append("massdns")   # puredns shells out to massdns
         produced.append("subs_puredns.txt"); used.append("puredns")
     elif ctx.on("dnsx"):
         ctx.run(["dnsx", "-d", dom, "-w", str(wl), "-silent", "-t",
@@ -510,7 +527,7 @@ def phase2_active(ctx: Ctx) -> dict:
         if not resolvers:
             ctx.note("no resolver list; dnsx used system resolvers")
 
-    if ctx.on("dnscan") and ctx.deep:
+    if ctx.on("dnscan"):
         script = registry.get("dnscan").path() or "dnscan.py"
         ctx.run(["python3", script, "-d", dom, "-w", str(wl), "-t", "50"],
                 "subs_dnscan.txt", timeout=1800)
@@ -518,7 +535,14 @@ def phase2_active(ctx: Ctx) -> dict:
 
     # Live certificate monitoring is long-running; report the option, don't block.
     if ctx.on("gungnir"):
-        ctx.note("gungnir available: run `gungnir -d %s` separately for continuous CT monitoring" % dom)
+        # gungnir streams certificate transparency forever; run it bounded so the tool is
+        # actually exercised in the round instead of only being mentioned in a note
+        write_lines(ctx.path(".gungnir_roots.txt"), [dom])
+        ctx.run(["gungnir", "-r", str(ctx.path(".gungnir_roots.txt")), "-j"],
+                "subs_gungnir.txt", timeout=120)
+        ctx.path(".gungnir_roots.txt").unlink(missing_ok=True)
+        if ctx.path("subs_gungnir.txt").exists():
+            produced.append("subs_gungnir.txt"); used.append("gungnir (120s window)")
 
     ctx.merge(produced, "subs_active.txt")
     base = read_lines(ctx.path("subs_active.txt"))
@@ -621,7 +645,7 @@ def phase3_infra(ctx: Ctx) -> dict:
                      "(private/CDN address space or no record)")
     else:
         ctx.note("asnmap missing — infrastructure mapping limited to PTR/TLD pivots")
-    if ctx.on("spk") and ctx.deep:
+    if ctx.on("spk"):
         ctx.run(["spk", "-json", "-s", root_domain(dom).split(".")[0]], "spk.json", timeout=180)
         try:
             for row in json.loads(ctx.path("spk.json").read_text(encoding="utf-8")):
@@ -674,7 +698,7 @@ def phase3_infra(ctx: Ctx) -> dict:
         produced.append("ptr_domains.txt"); used.append("dnsx -ptr")
         ctx.path(".ptr_input.txt").unlink(missing_ok=True)
 
-    if ctx.deep and ctx.on("tldbrute"):
+    if ctx.on("tldbrute"):
         ctx.run(["tldbrute", "-d", root_domain(dom)], "tld_variants.txt", timeout=600)
         produced.append("tld_variants.txt"); used.append("tldbrute")
 
@@ -946,7 +970,7 @@ def phase7_urls(ctx: Ctx) -> dict:
                            "timeout": 1800}])
         ctx.path(".katana_in.txt").unlink(missing_ok=True)
         produced.append("urls_katana.txt"); used.append("katana")
-    if ctx.on("gospider") and ctx.deep:
+    if ctx.on("gospider"):
         write_lines(ctx.path(".gs_in.txt"), alive[: ctx.caps["crawl_hosts"]])
         ctx.run(["gospider", "-S", str(ctx.path(".gs_in.txt")), "-t", "10",
                  "-d", str(prof.katana_depth), "--js", "--sitemap", "--robots",
@@ -1395,11 +1419,18 @@ def phase9_dirs(ctx: Ctx) -> dict:
         if not ctx.dry_run and ctx.path("robots_history.txt").exists():
             produced.append("robots_history.txt"); used.append("roboxtractor")
 
-    if ctx.on("github-endpoints") and os.environ.get("GITHUB_TOKEN"):
-        ctx.run(["github-endpoints", "-q", "-k", "-d", ctx.domain,
-                 "-t", os.environ["GITHUB_TOKEN"]], "github_endpoints.txt", timeout=900)
+    if ctx.on("github-endpoints"):
+        token = os.environ.get("GITHUB_TOKEN", "")
+        argv = ["github-endpoints", "-q", "-k", "-d", ctx.domain]
+        if token:
+            argv += ["-t", token]
+        res = ctx.run(argv, "github_endpoints.txt", timeout=900)
         if not ctx.dry_run and ctx.path("github_endpoints.txt").exists():
             produced.append("github_endpoints.txt"); used.append("github-endpoints")
+        if not token and getattr(res, "state", "") in ("failed", "needs-key", "empty"):
+            # indexing the token dict here used to raise KeyError and take phase 9 down
+            ctx.note("github-endpoints produced nothing — it needs GITHUB_TOKEN "
+                     "(Settings → API keys)")
 
     # Consolidate into dirs.txt
     hits: set[str] = set()
@@ -1810,6 +1841,20 @@ DISPATCH = {
     13: phase13_takeover, 14: phase14_attack,
 }
 
+# Tools that share a job: if one of them ran, the others were not "skipped".
+LANES = {
+    # one job, several candidate tools: the lane is covered when any of them ran
+    "dnsx": ("dnsx", "puredns", "massdns"),
+    "massdns": ("massdns", "puredns"),
+    "puredns": ("puredns", "massdns"),
+    "dirsearch": ("dirsearch", "feroxbuster", "ffuf"),
+    "ffuf": ("ffuf", "feroxbuster", "dirsearch"),
+    "feroxbuster": ("feroxbuster", "dirsearch", "ffuf"),
+    "subjack": ("subjack", "subzy"),
+    "subzy": ("subzy", "subjack"),
+}
+# Opt-in by flag, so their absence is not a skip (payloads are never sent unasked).
+INJECT_ONLY = ("sqlmap", "dalfox")
 ACTIVE_PHASES = tuple(n for n, m in PHASES.items() if m["active"])
 PASSIVE_PHASES = tuple(n for n, m in PHASES.items() if not m["active"])
 
@@ -1827,6 +1872,7 @@ def run_phase(ctx: Ctx, number: int) -> dict:
     # notes belong to the phase that produced them; they used to accumulate across the
     # whole run, so phase 3's asnmap remark appeared on phase 4's card
     ctx.notes.clear()
+    ctx.attempted.clear()
     ctx.eng.set_phase(number, "running")
     t0 = time.time()
     try:
@@ -1839,6 +1885,37 @@ def run_phase(ctx: Ctx, number: int) -> dict:
     elapsed = round(time.time() - t0, 1)
     result.update({"status": status, "elapsed_s": elapsed, "phase": number,
                    "name": PHASES[number]["name"]})
+    # every planned tool either ran or is named here — silence is what made "skipped
+    # tools" impossible to explain from the dashboard
+    try:
+        attempted = set(ctx.attempted)
+        planned = [k for k in plan_mod.order_keys(number, list(plan_mod.STEPS.get(number, ())))
+                   if registry.get(k) is not None]
+        missing = []
+        for key in planned:
+            entry = registry.get(key)
+            if not entry or not entry.available:
+                continue
+            if key in INJECT_ONLY and not ctx.inject:
+                continue
+            lane = LANES.get(key, (key,))
+            covered = False
+            for candidate in lane:
+                other = registry.get(candidate)
+                for bin_name in ((other.bins if other else ()) or (candidate,)):
+                    if any(bin_name in line for line in attempted):
+                        covered = True
+                        break
+                if covered:
+                    break
+            if not covered:
+                missing.append(key)
+        if missing:
+            result.setdefault("not_attempted", missing)
+            result.setdefault("notes", []).append(
+                "not attempted this run: " + ", ".join(missing))
+    except Exception:
+        pass
     extra = {k: result[k] for k in ("more_hosts", "deep_cap") if result.get(k)}
     ctx.eng.set_phase(number, status, elapsed_s=elapsed,
                       counts={"count": result.get("count", 0)},

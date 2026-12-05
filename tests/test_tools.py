@@ -729,5 +729,110 @@ class TestDirScanFallback(unittest.TestCase):
         self.assertIn("Scan ${st.more_hosts} more", dashboard.PAGE)
 
 
+
+class TestNoSilentSkips(unittest.TestCase):
+    """Every planned tool is attempted; a missing key is reported, not used as a gate."""
+
+    def _ctx(self, dry_run=True):
+        import tempfile
+        from pathlib import Path
+
+        from reconx.governor import Governor
+        from reconx.phases import Ctx
+        from reconx.runner import Runner
+        from reconx.state import Engagement
+
+        home = Path(tempfile.mkdtemp())
+        base = home / "engagements"
+        base.mkdir(parents=True)
+        eng = Engagement.create("example.com", base, "ex", owner="local")
+        gov = Governor.auto("light", 2)
+        return eng, Ctx(eng=eng, runner=Runner(gov, eng.logs, eng.artifacts, dry_run=dry_run),
+                        gov=gov, deep=False, active=True, inject=False, opts={})
+
+    def test_phase1_attempts_chaos_github_and_amass_without_keys(self):
+        import os
+        from unittest import mock
+
+        eng, ctx = self._ctx()
+        ctx.phase = 1
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("PDCP_API_KEY", "GITHUB_TOKEN")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            phases_mod_run(ctx, 1)
+        joined = " ".join(ctx.attempted)
+        for tool in ("chaos", "github-subdomains", "amass"):
+            with self.subTest(tool=tool):
+                self.assertIn(tool, joined, "a tool must not be hidden behind a key check")
+
+    def test_phase1_audit_reports_nothing_missing(self):
+        eng, ctx = self._ctx()
+        ctx.phase = 1
+        result = phases_mod_run(ctx, 1)
+        self.assertIsNone(result.get("not_attempted"))
+
+    def test_gungnir_is_exercised_not_merely_mentioned(self):
+        import inspect
+
+        from reconx import phases
+
+        source = inspect.getsource(phases.phase2_active)
+        self.assertIn('"gungnir"', source)
+        self.assertIn('ctx.run(["gungnir"', source.replace("\\n", "\n"))
+
+    def test_no_tool_is_gated_behind_deep(self):
+        import re
+        from pathlib import Path
+
+        from reconx import phases
+
+        source = Path(phases.__file__).read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"ctx\.deep and ctx\.on\(", source), [],
+                         "a tool must not be skipped because --deep was not passed")
+
+    def test_environment_keys_are_never_indexed(self):
+        import re
+        from pathlib import Path
+
+        from reconx import phases
+
+        source = Path(phases.__file__).read_text(encoding="utf-8")
+        # os.environ["GITHUB_TOKEN"] used to raise KeyError and take phase 9 down
+        self.assertEqual(re.findall(r'os\.environ\["[A-Z_]+"\]', source), [])
+
+    def test_audit_names_what_did_not_run(self):
+        import tempfile
+        from pathlib import Path
+
+        from reconx import phases
+
+        eng, ctx = self._ctx()
+        original = phases.DISPATCH[5]
+
+        def nothing(c):
+            return {"count": 0, "artifacts": [], "tools": [], "notes": []}
+
+        phases.DISPATCH[5] = nothing
+        try:
+            ctx.phase = 5
+            result = phases.run_phase(ctx, 5)
+        finally:
+            phases.DISPATCH[5] = original
+        self.assertIn("not_attempted", result)
+        self.assertTrue(any("not attempted" in n for n in result["notes"]))
+
+    def test_alternatives_inside_one_lane_are_not_reported(self):
+        from reconx import phases
+
+        self.assertIn("feroxbuster", phases.LANES["dirsearch"])
+        self.assertIn("subzy", phases.LANES["subjack"])
+        self.assertEqual(sorted(phases.INJECT_ONLY), ["dalfox", "sqlmap"])
+
+
+def phases_mod_run(ctx, number):
+    from reconx import phases
+    return phases.run_phase(ctx, number)
+
+
 if __name__ == "__main__":
     unittest.main()
