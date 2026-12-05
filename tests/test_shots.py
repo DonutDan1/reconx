@@ -189,5 +189,66 @@ class TestToolFailureDoesNotAbort(unittest.TestCase):
         self.assertEqual(eng.phase_status(12), "done")
 
 
+
+class TestLiveToolState(unittest.TestCase):
+    """A card turns green when its tool finishes, and only the running tool pulses."""
+
+    def test_running_info_names_the_tool_key(self):
+        from reconx import dashboard
+
+        info = dashboard._running_info({"busy": True, "running_tool": "feroxbuster",
+                                        "events": []})
+        self.assertEqual(info["key"], "feroxbuster")
+        self.assertTrue(info["busy"])
+
+    def test_running_info_ignores_the_event_delta(self):
+        """A poll with no new events must still report what is running."""
+        from reconx import dashboard
+
+        info = dashboard._running_info({"busy": True, "running_tool": "bfac", "events": []})
+        self.assertEqual(info["key"], "bfac")
+
+    def test_idle_reports_nothing_running(self):
+        from reconx import dashboard
+
+        self.assertFalse(dashboard._running_info({"busy": False, "events": []})["busy"])
+
+    def test_manager_tracks_the_running_tool(self):
+        from reconx import dashboard
+
+        manager = dashboard.RunManager()
+        manager.emit({"kind": "start", "label": "nuclei", "argv": ["nuclei"]})
+        self.assertEqual(manager.running_tool, "nuclei")
+        manager.emit({"kind": "done", "label": "nuclei", "state": "ok"})
+        self.assertEqual(manager.running_tool, "")
+
+    def test_snapshot_carries_the_running_tool_only_while_busy(self):
+        from reconx import dashboard
+
+        manager = dashboard.RunManager()
+        manager.running_tool = "naabu"
+        self.assertEqual(manager.snapshot(0).get("running_tool"), "",
+                         "not busy means nothing is running")
+
+    def test_the_page_keeps_a_live_tool_map(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        for needle in ("liveTools", "rememberLive", "liveStateFor"):
+            self.assertIn(needle, page)
+        self.assertIn("liveStateFor(t.key)||liveStateFor(t.name)", page)
+
+    def test_event_seq_is_never_reset(self):
+        """A reset made every event of the new run older than the client's cursor."""
+        import inspect
+
+        from reconx import dashboard
+
+        for method in (dashboard.RunManager.start, dashboard.RunManager.start_tool):
+            source = inspect.getsource(method)
+            self.assertNotIn("self._seq = 0", source)
+        self.assertNotIn("self._seq = 0", inspect.getsource(dashboard.RunManager.emit))
+
+
 if __name__ == "__main__":
     unittest.main()

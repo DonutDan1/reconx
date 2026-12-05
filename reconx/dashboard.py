@@ -54,6 +54,7 @@ class RunManager:
         self.events: deque[dict] = deque(maxlen=3000)
         self.current: dict | None = None
         self.last: dict | None = None
+        self.running_tool: str = ""
         self._seq = 0
         self.cancel = threading.Event()
 
@@ -62,6 +63,17 @@ class RunManager:
         self._seq += 1
         event = {**event, "seq": self._seq, "ts": time.time()}
         self.events.append(event)
+        # What holds the single job slot right now. The UI cannot infer this from the
+        # event *delta* it receives (a poll with no new events would say "nothing runs"),
+        # so the server tracks it.
+        kind = event.get("kind")
+        if kind == "start" and event.get("label"):
+            self.running_tool = str(event["label"])
+        elif kind == "tool_start":
+            self.running_tool = str(event.get("name") or event.get("tool") or "")
+        elif kind in ("done", "cancel", "skip") and event.get("label"):
+            if self.running_tool == str(event["label"]):
+                self.running_tool = ""
         if event.get("kind") in ("phase_done", "phase_cancelled") and self.current is not None:
             # "phases" holds the requested phase numbers (a list) — keep run
             # results under their own key or the lookup raises TypeError.
@@ -159,6 +171,7 @@ class RunManager:
             "current": self.current,
             "last": self.last,
             "events": [e for e in self.events if e.get("seq", 0) > since][-400:],
+            "running_tool": self.running_tool if self.busy() else "",
             "seq": self._seq,
         }
 
@@ -172,7 +185,8 @@ class RunManager:
         # The log panel shows this run. Keeping the previous run's 3,000 events made a
         # single-phase run look like it executed every tool that ever ran in the project.
         self.events.clear()
-        self._seq = 0
+        # keep _seq monotonic: the client resumes from `since=<last seq it saw>`, and a
+        # reset would make the new run's events look older than the cursor
         self.started_at = time.time()
         cfg = settings_mod.load()
         if profile in (None, "", "auto"):
@@ -207,6 +221,7 @@ class RunManager:
             except Exception as exc:  # noqa: BLE001
                 self.emit({"kind": "error", "message": f"{type(exc).__name__}: {exc}"})
             finally:
+                self.running_tool = ""
                 self.events.append({"kind": "idle", "seq": self._seq + 1, "ts": time.time()})
                 self.current = None
                 self.cancel.clear()
@@ -239,7 +254,8 @@ class RunManager:
         self.cancel.clear()
         # same rule as a phase run: the log panel shows this run, not the previous one
         self.events.clear()
-        self._seq = 0
+        # keep _seq monotonic: the client resumes from `since=<last seq it saw>`, and a
+        # reset would make the new run's events look older than the cursor
         self.started_at = time.time()
         cfg = settings_mod.load()
         profile = cfg.preferred_profile()
@@ -273,6 +289,7 @@ class RunManager:
             except Exception as exc:  # noqa: BLE001
                 self.emit({"kind": "error", "message": f"{type(exc).__name__}: {exc}"})
             finally:
+                self.running_tool = ""
                 self.events.append({"kind": "idle", "seq": self._seq + 1, "ts": time.time()})
                 self.current = None
                 self.cancel.clear()
@@ -316,7 +333,8 @@ class RunManager:
         self.cancel.clear()
         # same rule as a phase run: the log panel shows this run, not the previous one
         self.events.clear()
-        self._seq = 0
+        # keep _seq monotonic: the client resumes from `since=<last seq it saw>`, and a
+        # reset would make the new run's events look older than the cursor
         self.started_at = time.time()
         cfg = settings_mod.load()
         profile = cfg.preferred_profile()
@@ -357,6 +375,7 @@ class RunManager:
             except Exception as exc:  # noqa: BLE001
                 self.emit({"kind": "error", "message": f"{type(exc).__name__}: {exc}"})
             finally:
+                self.running_tool = ""
                 self.events.append({"kind": "idle", "seq": self._seq + 1, "ts": time.time()})
                 self.current = None
                 self.cancel.clear()
@@ -1506,7 +1525,8 @@ const TOOL_STATE_LABEL={ok:'done',empty:'done (empty)',failed:'failed',timeout:'
   'needs-key':'needs API key',pending:'pending',missing:'not installed'};
 function toolStatePill(t){
   const running=wfIsRunning(t.key);
-  const raw=running?'running':(t.state||(t.installed?'pending':'missing'));
+  const live=liveStateFor(t.key)||liveStateFor(t.name)||'';
+  const raw=running?'running':(live||t.state||(t.installed?'pending':'missing'));
   const label=TOOL_STATE_LABEL[raw]||raw;
   const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
     'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip',
@@ -1675,7 +1695,7 @@ function toolStatesRow(st,planned){
   const names=(planned&&planned.length)?planned:Object.keys(states);
   if(!names.length) return '';
   return '<div class="tstates">'+names.slice(0,10).map(name=>{
-    const raw=states[name]||'pending';
+    const raw=(liveStateFor(name)||states[name]||'pending');
     const label=TOOL_STATE_LABEL[raw]||raw;
     const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
       'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip'}[label]||'st-idle';
@@ -2033,6 +2053,25 @@ const TOOL_STATE={
   skipped: {icon:'–', cls:'note', word:'skipped'},
 };
 const liveRows=new Map();       // tool label -> log row while it runs
+/* What each tool is doing *right now*, from the event stream: `start` -> running,
+   `done`/`cancel`/`skip` -> its final state. This is what makes a card go green the
+   moment a tool finishes instead of waiting for the phase to end. */
+const liveTools=new Map();      // tool label -> {state, ts}
+function liveStateFor(key){
+  const hit=liveTools.get(key);
+  return hit?hit.state:'';
+}
+function rememberLive(e){
+  const label=e.label||e.tool;
+  if(!label) return;
+  if(e.kind==='start'){ liveTools.set(label,{state:'running',ts:e.ts||Date.now()/1000}); return; }
+  if(e.kind==='done'||e.kind==='cancel'){
+    liveTools.set(label,{state:e.kind==='cancel'?'stopped':(e.state||(e.rc===0?'ok':'failed')),
+                         ts:e.ts||Date.now()/1000});
+    return;
+  }
+  if(e.kind==='skip'){ liveTools.set(label,{state:'skipped',ts:e.ts||Date.now()/1000}); }
+}
 function _logLine(e){
   const kind=e.kind||'ln';
   if(kind==='plan') return;
@@ -2952,6 +2991,7 @@ async function loadCapture(){
 
 /* ---------------- refresh loop ---------------- */
 let lastSeq=0, phasesCache=[];
+let wasBusy=false;   // used to re-render the Workflow view on the busy→idle edge
 async function refresh(first){
   let s;
   try{ s=await api('/api/state?since='+(first?0:lastSeq)
@@ -2964,6 +3004,11 @@ async function refresh(first){
   const cur=s.manager&&s.manager.current;
   state.attackRunning=(cur&&cur.kind==='attack')?cur.tool:'';
   state.running=s.running||{};
+  if(!(state.running.busy) && liveTools.size){
+    // the run ended: stored phase states are authoritative again, but keep the last
+    // known result so a finished card stays green instead of flickering back to pending
+    liveTools.forEach((v,k)=>{ if(v.state==='running') liveTools.delete(k); });
+  }
   $('#engPill').innerHTML=state.eng?`<b>${esc(s.domain||state.eng)}</b>`:'no engagement';
   const g=s.gov;
   $('#govPill').innerHTML=`<b>${esc(g.profile)}</b> · ${g.jobs} job${g.jobs>1?'s':''} · ${g.max_rss_mb} MB`;
@@ -2976,13 +3021,17 @@ async function refresh(first){
   if(first) await loadScope();
   if(first||state.view==='artifacts') await loadFiles();
   const busy=!!s.manager.busy, stopping=!!s.manager.stopping;
+  // The Workflow cards read live per-tool state; they must repaint while a run is going
+  // and once more when it ends, or a finished tool keeps showing "pending".
+  if(state.view==='workflow' && (busy || busy!==wasBusy)) loadWorkflow();
+  wasBusy=busy;
   ['#btn-recon','#btn-passive','#btn-active','#btn-all'].forEach(sel=>{const el=$(sel); if(el) el.disabled=busy});
   const stopBtn=$('#btn-stop');
   stopBtn.style.display=busy?'':'none';
   stopBtn.disabled=stopping;
   stopBtn.textContent=stopping?'Stopping…':'■ Stop';
   const before=$('#log').children.length;
-  (s.manager.events||[]).forEach(logLine);
+  (s.manager.events||[]).forEach(e=>{rememberLive(e); logLine(e);});
   if(first && !s.manager.events.length){
     $('#log').innerHTML='<div class="empty">No run yet. Pick an engagement, then press Recon.</div>';
   } else if($('#log').children.length>before){
@@ -3009,7 +3058,6 @@ refresh(true).then(()=>{
   if(seedQ && state.eng){ showView('explain'); $('#askInput').value=seedQ; sendAsk(); }
 });
 setInterval(()=>refresh(false),2500);
-setInterval(()=>{ if((state.running||{}).busy && state.view==='workflow') loadWorkflow(); }, 3000);
 window.addEventListener('hashchange',()=>{
   const h=normaliseView((location.hash||'').replace('#',''));
   showView(VIEWS.includes(h)?h:(h==='home'?'home':'workflow'));
@@ -4318,9 +4366,11 @@ def _running_info(snapshot: dict) -> dict:
         return {"key": current["tool"], "kind": current.get("kind", "attack"),
                 "name": current.get("name") or current["tool"], "busy": True}
     if snapshot.get("busy"):
-        for event in reversed(snapshot.get("events") or []):
-            if event.get("kind") == "start" and event.get("label"):
-                return {"key": "", "kind": "phase", "name": event["label"], "busy": True}
+        tool = snapshot.get("running_tool") or ""
+        if tool:
+            # the label *is* the tool key for recon tools, so the card can match it
+            return {"key": tool, "kind": "phase", "name": tool, "busy": True}
+        return {"key": "", "kind": "phase", "name": "", "busy": True}
     return {"key": "", "kind": "", "name": "", "busy": False}
 
 

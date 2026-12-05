@@ -149,13 +149,14 @@ class TestRunningInfo(unittest.TestCase):
                               "current": {"kind": "recon", "tool": "httpx", "name": "httpx"}})
         self.assertEqual((info["key"], info["kind"], info["name"]), ("httpx", "recon", "httpx"))
 
-    def test_phase_run_reports_the_tool_from_the_last_start_event(self):
+    def test_phase_run_reports_the_running_tool(self):
+        """The snapshot carries the tool; deriving it from the event *delta* broke as
+        soon as a poll arrived with no new events."""
         from reconx.dashboard import _running_info
         info = _running_info({"busy": True, "current": {"phases": [7]},
-                              "events": [{"kind": "start", "label": "katana"},
-                                         {"kind": "done", "label": "katana"},
-                                         {"kind": "start", "label": "gau"}]})
+                              "running_tool": "gau", "events": []})
         self.assertEqual(info["name"], "gau")
+        self.assertEqual(info["key"], "gau")
         self.assertEqual(info["kind"], "phase")
 
     def test_idle_reports_nothing(self):
