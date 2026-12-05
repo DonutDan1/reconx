@@ -3,6 +3,16 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.22.1]
+
+### Fixed
+- **"Run all" failed with `phases must be integers`.** The UI mapped `p.number`, a field
+  the phase payload does not have (`id`), so every entry became `undefined` → `[null,…]`.
+  The buttons now send `p.id`.
+- The run endpoint accepts `"3"`, `3` and `"3,5"`, ignores nulls and junk, and answers
+  `no valid phase numbers in …` instead of a generic type error when nothing usable is
+  left.
+
 ## [0.22.0]
 
 ### Added

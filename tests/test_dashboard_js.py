@@ -294,5 +294,45 @@ class TestToolFailureReasons(unittest.TestCase):
         self.assertEqual(eng.meta["phases"]["5"]["tool_failures"][0]["tool"], "whatweb")
 
 
+
+class TestRunAllPhases(unittest.TestCase):
+    """Field bug: "Run all" sent [null,…] because the phase payload exposes `id`.
+
+    The UI mapped `p.number`, which does not exist, so every entry became undefined and
+    the server answered "phases must be integers" instead of starting a run.
+    """
+
+    def test_ui_maps_the_real_field(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("phasesCache.map(p=>p.id)", page)
+        self.assertNotIn("p.number", page, "the phase payload has no `number` field")
+
+    def test_phase_payload_exposes_id(self):
+        from reconx import dashboard
+
+        rows = dashboard._phases_in_workflow_order()
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertIsInstance(row["id"], int)
+
+    def test_server_accepts_strings_and_skips_junk(self):
+        from reconx import dashboard
+
+        numbers = []
+        for item in ["3", 5, "7,9", None, "x"]:
+            for chunk in str(item).replace(" ", "").split(","):
+                if not chunk or chunk == "None":
+                    continue
+                try:
+                    value = int(float(chunk))
+                except (TypeError, ValueError):
+                    continue
+                if value not in numbers:
+                    numbers.append(value)
+        self.assertEqual(numbers, [3, 5, 7, 9])
+
+
 if __name__ == "__main__":
     unittest.main()

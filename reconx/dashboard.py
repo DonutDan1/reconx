@@ -1336,14 +1336,14 @@ $('#btn-stop').onclick=async()=>{
 };
 $('#btn-active').onclick=()=>{
   if(confirm('Active phases brute-force and scan the target. Scope is enforced, but only run this where you may test.'))
-    runPhases(phasesCache.filter(p=>p.active).map(p=>p.number),true);
+    runPhases(phasesCache.filter(p=>p.active).map(p=>p.id),true);
 };
 $('#btn-all').onclick=()=>{
   if(!confirm('Run every phase (1-'+phasesCache.length+') on this project?\n\n'
     +'That includes active work: DNS bruteforce, vhost fuzzing, directory fuzzing, '
     +'port scanning and nuclei templates. Scope is enforced at every step, and this '
     +'can take a long time on a real target — you can press Stop at any point.')) return;
-  runPhases(phasesCache.map(p=>p.number),true);
+  runPhases(phasesCache.map(p=>p.id),true);
 };
 
 /* ---------------- log ---------------- */
@@ -3152,11 +3152,25 @@ class Handler(BaseHTTPRequestHandler):
         eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
         if not eng:
             return self._json({"ok": False, "message": "unknown engagement"}, 404)
-        numbers = body.get("phases") or [1, 3, 5, 7]
-        try:
-            numbers = [int(n) for n in numbers]
-        except (TypeError, ValueError):
-            return self._json({"ok": False, "message": "phases must be integers"}, 400)
+        raw = body.get("phases") or [1, 3, 5, 7]
+        if not isinstance(raw, (list, tuple)):
+            raw = [raw]
+        numbers = []
+        for item in raw:
+            # accept 3, "3" and "3,5"; ignore nulls and junk rather than failing the run
+            for chunk in str(item).replace(" ", "").split(","):
+                if not chunk:
+                    continue
+                try:
+                    value = int(float(chunk))
+                except (TypeError, ValueError):
+                    continue
+                if value in phases_mod.PHASES and value not in numbers:
+                    numbers.append(value)
+        if not numbers:
+            return self._json({"ok": False,
+                               "message": f"no valid phase numbers in {raw!r} (expected 1-{max(phases_mod.PHASES)})"},
+                              400)
         bad = [n for n in numbers if n not in phases_mod.PHASES]
         if bad:
             return self._json({"ok": False, "message": f"unknown phases {bad}"}, 400)
