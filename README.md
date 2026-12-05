@@ -130,7 +130,7 @@ Wordlists are looked up in `$RECONX_WORDLIST_DIR`, `./wordlists`,
 
 | # | Phase | Traffic | Main tools (fallback) |
 |---|---|---|---|
-| 1 | Passive subdomains | none | subfinder, assetfinder, crt.sh, chaos, findomain, github-subdomains (amass with `--deep`) |
+| 1 | Passive subdomains | none | subfinder, assetfinder, certificate transparency (crt.sh → certspotter → OTX → hackertarget), chaos, findomain, github-subdomains (amass with `--deep`) |
 | 2 | Active enum & bruteforce | `--active` | puredns+massdns (dnsx), gotator, ffuf |
 | 3 | Infrastructure mapping | none | asnmap, whois/radb, mapcidr/prips, dnsx -ptr, tldbrute |
 | 4 | WAF bypass & origin IP | none | favirecon (httpx -favicon), analyticsrelationships, cdncheck |

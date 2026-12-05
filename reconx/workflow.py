@@ -50,7 +50,7 @@ ROUNDS: tuple[dict, ...] = (
     {
         "key": "consolidate1",
         "round": 2,
-        "title": "Consolidate Subdomains & Discover Live Web Servers — Round 1",
+        "title": "Consolidate Subdomains & Discover Live Web Servers (pass 1 of 3)",
         "phase": 5,
         "why": (
             "Each source returned its own list. Merge them into one deduplicated set, then "
@@ -76,7 +76,7 @@ ROUNDS: tuple[dict, ...] = (
     {
         "key": "consolidate2",
         "round": 4,
-        "title": "Consolidate Subdomains & Discover Live Web Servers — Round 2",
+        "title": "Consolidate Subdomains & Discover Live Web Servers (pass 2 of 3)",
         "phase": 5,
         "why": (
             "Brute force adds names to the map. Merge again and re-probe: hosts that were "
@@ -102,7 +102,7 @@ ROUNDS: tuple[dict, ...] = (
     {
         "key": "consolidate3",
         "round": 6,
-        "title": "Consolidate Subdomains & Discover Live Web Servers — Round 3",
+        "title": "Consolidate Subdomains & Discover Live Web Servers (pass 3 of 3)",
         "phase": 5,
         "why": (
             "JavaScript analysis also yields hostnames the DNS rounds never saw. Fold them in, "

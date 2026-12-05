@@ -201,5 +201,35 @@ class TestWorkflowUnion(PlanCase):
                 self.assertIn(key, toollib.TOOLS, "the Workflow card could not run it")
 
 
+
+class TestRoundNumbering(PlanCase):
+    """Rounds are the flow: 1..n, no gaps, and no second numbering inside a title."""
+
+    def test_rounds_are_numbered_1_to_n(self):
+        from reconx import workflow
+
+        numbers = [spec["round"] for spec in workflow.ROUNDS]
+        self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
+
+    def test_titles_do_not_restate_a_round_number(self):
+        import re
+
+        from reconx import workflow
+
+        for spec in workflow.ROUNDS:
+            with self.subTest(round=spec["round"]):
+                self.assertIsNone(re.search(r"\bRound\s*\d+", spec["title"]),
+                                  f"round {spec['round']} title renumbers itself")
+                self.assertTrue(spec["title"].strip())
+
+    def test_every_round_has_a_phase_and_a_why(self):
+        from reconx import phases, workflow
+
+        for spec in workflow.ROUNDS:
+            with self.subTest(round=spec["round"]):
+                self.assertIn(spec["phase"], phases.PHASES)
+                self.assertTrue(spec.get("why"))
+
+
 if __name__ == "__main__":
     unittest.main()

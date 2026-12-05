@@ -376,6 +376,17 @@ def parse_jsluice(path: Path) -> list[str]:
     return out
 
 
+def _ct_from_crtsh(text: str, dom: str) -> set[str]:
+    """crt.sh JSON array -> hostnames under ``dom``."""
+    out: set[str] = set()
+    for row in json.loads(text):
+        for name in str(row.get("name_value", "")).split("\n"):
+            name = name.strip().lower().lstrip("*.")
+            if name.endswith(dom) and " " not in name:
+                out.add(name)
+    return out
+
+
 def phase1_passive(ctx: Ctx) -> dict:
     dom, prof = ctx.domain, ctx.gov.profile
     produced: list[str] = []
@@ -394,33 +405,59 @@ def phase1_passive(ctx: Ctx) -> dict:
         produced.append("subs_assetfinder.txt"); used.append("assetfinder")
 
     # Certificate transparency: always possible with curl, no API key.
-    # crt.sh is flaky (502s under load), so retry once against each form of the
-    # query before giving up, and say so instead of silently producing 0 hosts.
-    ct_ok = False
-    for url in (f"https://crt.sh/?q=%25.{dom}&output=json",
-                f"https://crt.sh/?identity=%25.{dom}&output=json"):
-        res = ctx.run(["curl", "-fsSL", "--retry", "2", "--retry-delay", "2",
-                       "--retry-all-errors", "--max-time", "90", url],
-                      "subs_crtsh_raw.json", timeout=120)
-        if ctx.path("subs_crtsh_raw.json").exists() and ctx.path("subs_crtsh_raw.json").stat().st_size:
-            ct_ok = True
-            break
-    if not ct_ok and not ctx.dry_run:
-        ctx.note("crt.sh returned nothing (it 502s under load) — subfinder/findomain still cover CT")
-    raw = ctx.path("subs_crtsh_raw.json")
+    # Certificate transparency without a key. crt.sh is the primary but it 502s for
+    # minutes at a time (a 94 s wait for a 502), so every source is tried over HTTPS
+    # with a short timeout and the phase moves on instead of stalling the round.
+    ct_sources = () if not ctx.on("crt.sh") else (
+        ("crt.sh", f"https://crt.sh/?q=%25.{dom}&output=json",
+         lambda data: _ct_from_crtsh(data, dom)),
+        ("crt.sh(identity)", f"https://crt.sh/?identity=%25.{dom}&output=json",
+         lambda data: _ct_from_crtsh(data, dom)),
+        ("certspotter", f"https://api.certspotter.com/v1/issuances?domain={dom}"
+                        "&include_subdomains=true&expand=dns_names",
+         lambda data: {n.strip().lower().lstrip("*.")
+                       for row in json.loads(data)
+                       for n in (row.get("dns_names") or [])
+                       if n.strip().lower().lstrip("*.").endswith(dom)}),
+        ("otx", f"https://otx.alienvault.com/api/v1/indicators/domain/{dom}/passive_dns",
+         lambda data: {row.get("hostname", "").strip().lower()
+                       for row in (json.loads(data).get("passive_dns") or [])
+                       if row.get("hostname", "").strip().lower().endswith(dom)}),
+        ("hackertarget", f"https://api.hackertarget.com/hostsearch/?q={dom}",
+         lambda data: {line.split(",")[0].strip().lower()
+                       for line in data.splitlines()
+                       if "," in line and line.split(",")[0].strip().lower().endswith(dom)}),
+    )
     hosts: set[str] = set()
-    if raw.exists() and raw.stat().st_size:
+    ct_source = ""
+    ct_errors: list[str] = []
+    for name, url, parse in ct_sources:
+        if not url.lower().startswith("https://"):
+            continue
+        res = ctx.run(["curl", "-fsSL", "--max-time", "25", "--retry", "1",
+                       "--retry-delay", "1", url], "subs_crtsh_raw.json", timeout=40)
+        raw = ctx.path("subs_crtsh_raw.json")
+        if not raw.exists() or not raw.stat().st_size:
+            ct_errors.append(f"{name}: {getattr(res, 'state', 'failed')}")
+            continue
         try:
-            for row in json.loads(raw.read_text(encoding="utf-8", errors="replace")):
-                for name in str(row.get("name_value", "")).split("\n"):
-                    name = name.strip().lower().lstrip("*.")
-                    if name.endswith(dom) and " " not in name:
-                        hosts.add(name)
-        except (json.JSONDecodeError, AttributeError):
-            ctx.note("crt.sh returned non-JSON (rate limited?) — skipping CT results")
+            found = parse(raw.read_text(encoding="utf-8", errors="replace"))
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            ct_errors.append(f"{name}: non-JSON reply (rate limited or blocked)")
+            continue
+        if found:
+            hosts |= found
+            ct_source = name
+            break
+        ct_errors.append(f"{name}: no matching hosts")
+    if ct_source:
+        ctx.note(f"certificate transparency: {len(hosts)} hosts from {ct_source}")
+    elif ct_errors and not ctx.dry_run:
+        ctx.note("certificate transparency unavailable — " + "; ".join(ct_errors[:3]))
     write_lines(ctx.path("subs_crtsh.txt"), sorted(hosts))
-    produced.append("subs_crtsh.txt"); used.append("crt.sh")
-    raw.unlink(missing_ok=True)
+    produced.append("subs_crtsh.txt")
+    used.append(f"CT ({ct_source or 'none'})")
+    ctx.path("subs_crtsh_raw.json").unlink(missing_ok=True)
 
     if ctx.on("chaos") and os.environ.get("PDCP_API_KEY"):
         ctx.run(["chaos", "-d", dom, "-silent"], "subs_chaos.txt", timeout=180)
