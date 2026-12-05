@@ -24,7 +24,9 @@ from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from . import __version__, engine, phases as phases_mod, report as report_mod, registry
 from . import explain as explain_mod
+from . import catalog as catalog_mod
 from . import notes as notes_mod
+from . import plan as plan_mod
 from . import workflow as workflow_mod
 from . import ingest as ingest_mod
 from . import extension as extension_mod
@@ -166,6 +168,11 @@ class RunManager:
         if self.busy():
             return False, "a run is already in progress"
         self.cancel.clear()
+        # The log panel shows this run. Keeping the previous run's 3,000 events made a
+        # single-phase run look like it executed every tool that ever ran in the project.
+        self.events.clear()
+        self._seq = 0
+        self.started_at = time.time()
         cfg = settings_mod.load()
         if profile in (None, "", "auto"):
             profile = cfg.preferred_profile()
@@ -189,6 +196,11 @@ class RunManager:
                 self.last = report.as_dict()
                 try:
                     report_mod.write(eng)
+                except Exception:
+                    pass
+                # a phase that was interrupted mid-run must not stay "running"
+                try:
+                    eng.reconcile_running(set())
                 except Exception:
                     pass
             except Exception as exc:  # noqa: BLE001
@@ -466,6 +478,7 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 .dot{width:7px;height:7px;border-radius:50%;background:#3a4756;flex:none}
 .status.done{color:var(--accent)} .status.done .dot{background:var(--accent)}
 .status.running{color:var(--blue)} .status.running .dot{background:var(--blue);animation:pulse 1.1s infinite}
+.status.interrupted{color:var(--warn)} .status.interrupted .dot{background:var(--warn)}
 .status.failed{color:var(--danger)} .status.failed .dot{background:var(--danger)}
 .status.skipped{color:var(--warn)} .status.skipped .dot{background:var(--warn)}
 @keyframes pulse{50%{opacity:.3}}
@@ -495,6 +508,18 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 
 /* ---------- artifacts ---------- */
 .files{max-height:calc(100vh - 240px);overflow:auto}
+.art-group{margin-bottom:6px}
+.art-gh{display:flex;align-items:center;gap:8px;padding:7px 10px;position:sticky;top:0;z-index:2;
+  background:#101720;border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+  font:600 10.5px var(--mono);color:var(--muted);letter-spacing:.4px;text-transform:uppercase}
+.art-group:first-child .art-gh{border-top:0}
+.art-gh .num{color:var(--accent);font-weight:700}
+.art-gh .nm{flex:1;text-transform:none;letter-spacing:0;font:600 11.5px var(--sans);color:var(--text)}
+.art-gh .rno{font:600 9px var(--mono);color:var(--faint);border:1px solid var(--line);
+  border-radius:4px;padding:1px 4px}
+.art-gh .cnt{font:600 10px var(--mono);color:var(--faint)}
+#prevPhase{font:600 10px var(--mono);color:var(--accent);letter-spacing:.4px;
+  text-transform:uppercase;border:1px solid #1c4a3a;border-radius:5px;padding:2px 7px}
 .file{display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:9px 14px;
   border-bottom:1px solid #161e28;cursor:pointer;font:400 13px var(--mono);color:#c8d6e6;text-align:left}
 .file:hover{background:var(--surface2)}
@@ -700,6 +725,26 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
 .keyrow .keyhint{flex:1 0 100%;font:10.5px/1.5 var(--mono);color:var(--faint);
   margin:-2px 0 6px 4px}
 .keyrow .keyhint b{color:var(--accent);font-weight:600}
+/* settings accordion */
+details.acc.card > summary{list-style:none;cursor:pointer;display:flex;align-items:center;
+  gap:8px;font:600 14px var(--sans);padding:2px 0}
+details.acc.card > summary::-webkit-details-marker{display:none}
+details.acc.card > summary::before{content:'▸';color:var(--faint);font-size:11px;
+  transition:transform .15s}
+details.acc.card[open] > summary::before{transform:rotate(90deg)}
+details.acc.card > summary:hover{color:var(--accent)}
+details.acc.card > *:not(summary){margin-top:10px}
+/* tool plan */
+.planphase{border-top:1px solid var(--line);padding:10px 0 6px}
+.planphase:first-child{border-top:0}
+.planphase .ph-h{font:600 12px var(--sans);margin-bottom:6px;color:var(--text)}
+.planphase .ph-h .small{font-weight:400;color:var(--faint);margin-left:6px}
+.planrow{display:flex;align-items:center;gap:8px;padding:2px 0}
+.planrow .pl-n{font:10px var(--mono);color:var(--faint);width:16px;text-align:right}
+.planrow .pl-k{font:12px var(--mono);color:var(--muted);flex:1}
+.planrow.off .pl-k{color:var(--faint);text-decoration:line-through}
+.planrow input{accent-color:var(--accent)}
+.planrow .btn.sm{padding:1px 6px;font-size:11px}
 .note-actions{display:flex;gap:5px;flex-wrap:wrap}
 .note-actions select{background:#0d1218;border:1px solid var(--line);color:var(--muted);
   border-radius:6px;font:11px var(--mono);padding:4px 6px}
@@ -943,6 +988,7 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
       <div class="panel">
         <div class="preview-head">
           <span class="t" id="prevName">Select an artifact</span>
+          <span class="phase" id="prevPhase"></span>
           <span class="s" id="prevMeta"></span>
           <button class="ghost" id="btn-explain-art" style="margin-left:auto;display:none">Explain with AI</button>
         </div>
@@ -1084,6 +1130,24 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
         <div class="row" style="margin-top:12px"><button id="llmSave" class="primary">Save LLM settings</button></div>
       </div>
 
+      <div class="card" style="margin-bottom:16px" id="planCard">
+        <div class="row" style="margin-bottom:6px">
+          <h2 style="margin:0;font:600 14px var(--sans)">Tool plan — which tools run, and in what order</h2>
+          <span class="pill" id="planMeta" style="margin-left:auto">—</span>
+        </div>
+        <p class="small" style="margin:0 0 4px">Unticking a tool means reconx never invokes it —
+        in the phase, in a single-tool run, anywhere. The arrows reorder the tools of phases
+        whose tools are independent (1, 9, 11, 12, 13); the rest keep their dependency order
+        and say so. This is what Overview and Workflow display.</p>
+        <div class="row" style="margin:10px 0 12px">
+          <button id="planUseful" class="ghost">Use most useful chain</button>
+          <button id="planDefault" class="ghost">Reset to default</button>
+          <button id="planSave" class="primary">Save plan</button>
+          <span class="small" id="planHint" style="margin-left:auto"></span>
+        </div>
+        <div id="planPhases"><div class="small">loading…</div></div>
+      </div>
+
       <div class="card" style="margin-bottom:16px">
         <h2 style="margin:0 0 4px;font:600 14px var(--sans)">Agent skill</h2>
         <p class="small" style="margin:0 0 12px">Install reconx as a Hermes skill so an agent
@@ -1211,6 +1275,106 @@ function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('on');
   setTimeout(()=>t.classList.remove('on'),2600)}
 
 /* ---------------- view switching ---------------- */
+// ------------------------------------------------------------------ tool plan
+let planState=null, planSteps={}, planOrdering=new Set();
+async function loadPlan(){
+  const r=await api('/api/plan');
+  if(!r||!r.ok){document.getElementById('planPhases').innerHTML='<div class="small">plan unavailable</div>';return;}
+  planState=r.plan||{}; planSteps=r.steps||{};
+  planOrdering=new Set((r.ordering_phases||[]).map(String));
+}
+function planPhaseName(n){
+  const p=(phasesCache||[]).find(x=>String(x.id)===String(n));
+  return p?p.name:'';
+}
+function renderPlan(){
+  const box=document.getElementById('planPhases');
+  const rows=[];
+  Object.keys(planSteps).sort((a,b)=>a-b).forEach(n=>{
+    const keys=planSteps[n]||[];
+    if(!keys.length) return;
+    const entry=planState[n]||{order:keys.slice(),enabled:keys.slice()};
+    entry.order=entry.order.filter(k=>keys.includes(k));
+    keys.forEach(k=>{if(!entry.order.includes(k))entry.order.push(k);});
+    entry.enabled=entry.enabled.filter(k=>keys.includes(k));
+    planState[n]=entry;
+    const canOrder=planOrdering.has(String(n));
+    const rowHtml=entry.order.map((key,i)=>{
+      const on=entry.enabled.includes(key);
+      return `<div class="planrow ${on?'':'off'}">
+        <input type="checkbox" data-plan-chk="${n}|${key}" ${on?'checked':''}>
+        <span class="pl-n">${i+1}</span><span class="pl-k">${esc(key)}</span>
+        ${canOrder?`<button class="btn ghost sm" data-plan-move="${n}|${key}|-1" title="Move up">↑</button>
+        <button class="btn ghost sm" data-plan-move="${n}|${key}|1" title="Move down">↓</button>`:''}
+      </div>`;
+    }).join('');
+    rows.push(`<div class="planphase"><div class="ph-h">Phase ${n} — ${esc(planPhaseName(n))}
+      <span class="small">${entry.enabled.length}/${keys.length} on${canOrder?'':' · fixed dependency order'}</span></div>${rowHtml}</div>`);
+  });
+  box.innerHTML=rows.join('')||'<div class="small">no tools in the catalogue</div>';
+  box.querySelectorAll('[data-plan-chk]').forEach(el=>el.onchange=()=>{
+    const [n,key]=el.dataset.planChk.split('|');
+    const entry=planState[n]; const on=entry.enabled.includes(key);
+    entry.enabled = el.checked ? [...entry.enabled,key] : entry.enabled.filter(k=>k!==key);
+    renderPlan();
+  });
+  box.querySelectorAll('[data-plan-move]').forEach(el=>el.onclick=()=>{
+    const [n,key,delta]=el.dataset.planMove.split('|');
+    const order=planState[n].order; const i=order.indexOf(key); const j=i+Number(delta);
+    if(i<0||j<0||j>=order.length) return;
+    [order[i],order[j]]=[order[j],order[i]]; renderPlan();
+  });
+  const total=Object.values(planState).reduce((a,e)=>a+e.enabled.length,0);
+  document.getElementById('planMeta').textContent=total+' tools on';
+}
+async function planSave(){
+  const r=await api('/api/plan',{method:'POST',body:JSON.stringify({plan:planState})});
+  if(!r||!r.ok) return toast((r&&r.message)||'could not save the plan','err');
+  planState=r.plan; renderPlan(); toast('tool plan saved','ok');
+  document.getElementById('planHint').textContent='saved '+new Date().toLocaleTimeString();
+  if(state.view==='workflow') loadWorkflow();
+  if(state.view==='home'&&phasesCache.length) renderPhases(phasesCache);
+  refresh(true);
+}
+async function planReset(preset){
+  const r=await api('/api/plan/reset',{method:'POST',body:JSON.stringify({preset})});
+  if(!r||!r.ok) return toast((r&&r.message)||'reset failed','err');
+  planState=r.plan; renderPlan();
+  toast(preset==='useful'?'loaded the most useful chain':'reset to the default order','ok');
+  document.getElementById('planHint').textContent='saved '+new Date().toLocaleTimeString();
+  await refresh(true);
+}
+function planInit(){
+  const save=document.getElementById('planSave');
+  if(!save) return;
+  save.onclick=planSave;
+  document.getElementById('planUseful').onclick=()=>planReset('useful');
+  document.getElementById('planDefault').onclick=()=>planReset('default');
+  loadPlan().then(renderPlan).catch(()=>{});
+}
+
+// Settings sections collapse into <details>; the first one stays open.
+function settingsAccordion(){
+  const view=document.getElementById('view-settings');
+  if(!view||view.dataset.acc) return;
+  const wrap=view.querySelector('.wrap')||view;
+  [...wrap.children].filter(el=>el.classList&&el.classList.contains('card')).forEach((card,i)=>{
+    const h2=card.querySelector('h2');
+    const title=h2?h2.textContent.trim():'Section';
+    const det=document.createElement('details');
+    det.className='acc card';
+    det.style.cssText=card.style.cssText;
+    det.open=(i===0);
+    const summary=document.createElement('summary');
+    summary.innerHTML='<span class="acc-t">'+noteEsc(title)+'</span>';
+    det.appendChild(summary);
+    if(h2) h2.remove();
+    [...card.childNodes].forEach(node=>det.appendChild(node));
+    card.replaceWith(det);
+  });
+  view.dataset.acc='1';
+}
+
 function showView(v){
   state.view=v;
   ['workflow','capture','notes','projects','home','artifacts','tips','explain','settings'].forEach(x=>{
@@ -1222,7 +1386,8 @@ function showView(v){
   if(v==='capture') loadCapture();
   if(v==='tips'&&!state.tipsLoaded) loadTips();
   if(v==='explain'){ loadLlmStatus(); loadAskThread(); }
-  if(v==='settings'){ loadSettings(); loadKeys(); loadExtension(); loadWordlists(); }
+  if(v==='settings'){ settingsAccordion(); loadSettings(); loadKeys(); loadExtension();
+    loadWordlists(); planInit(); }
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
   if(v==='notes') notesLoad();
@@ -1431,17 +1596,17 @@ function failBlock(st){
 
 // Compact per-tool state line for the Overview card: the same words the Workflow cards
 // use, so "done / skipped / failed" mean one thing in both views.
-function toolStatesRow(st){
+function toolStatesRow(st,planned){
   const states=(st&&st.tool_states)||{};
-  const names=Object.keys(states);
+  const names=(planned&&planned.length)?planned:Object.keys(states);
   if(!names.length) return '';
-  return '<div class="tstates">'+names.slice(0,8).map(name=>{
-    const raw=states[name];
+  return '<div class="tstates">'+names.slice(0,10).map(name=>{
+    const raw=states[name]||'pending';
     const label=TOOL_STATE_LABEL[raw]||raw;
     const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
       'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip'}[label]||'st-idle';
     return '<span class="tchip '+cls+'">'+esc(name)+' · '+esc(label)+'</span>';
-  }).join('')+(names.length>8?'<span class="tchip st-idle">+'+(names.length-8)+' more</span>':'')
+  }).join('')+(names.length>10?'<span class="tchip st-idle">+'+(names.length-10)+' more</span>':'')
     +'</div>';
 }
 
@@ -1635,12 +1800,14 @@ function renderPhases(phases){
         <span class="rno-chip">${esc(label)}</span>${extra}</div>
       <div class="name">${esc(title)}</div>
       <div class="desc">${esc(p.name)}${p.desc?' — '+esc(p.desc):''}</div>
-      ${toolStatesRow(st)}
+      ${toolStatesRow(st,p.tools)}
       ${failBlock(st)}
       <div class="foot">
         <button data-run="${p.id}" class="${gated?'warn':''}">${status==='done'?'Re-run':'Run'}</button>
         ${rounds.length?`<button class="ghost" data-round="${rounds[0].round}">Round ${rounds[0].round}</button>`:''}
         <button class="ghost" data-note-phase="${p.id}" title="Write a note about this phase">Note</button>
+        ${st.more_hosts?`<button class="ghost deep-more" data-deep="${p.id}"
+           title="Re-run with --deep: cap ${st.deep_cap||40} hosts">Scan ${st.more_hosts} more</button>`:''}
         ${gated?'<span class="small" title="needs Active">target traffic</span>':''}
         <span class="meta"><span class="status ${status}"><span class="dot"></span>${status}</span>
         ${count?`<span>${count.toLocaleString()}</span>`:''}
@@ -1649,6 +1816,10 @@ function renderPhases(phases){
   }).join('');
   document.querySelectorAll('[data-run]').forEach(b=>b.onclick=()=>runPhase(+b.dataset.run));
   document.querySelectorAll('[data-note-phase]').forEach(b=>b.onclick=()=>noteForPhase(+b.dataset.notePhase));
+  document.querySelectorAll('[data-deep]').forEach(b=>b.onclick=()=>{
+    if(!confirm('Deep re-run of phase '+b.dataset.deep+': scan the remaining hosts too. Continue?')) return;
+    runPhases([+b.dataset.deep], true, true);
+  });
   document.querySelectorAll('[data-round]').forEach(b=>b.onclick=()=>{
     showView('workflow');
     setTimeout(()=>{const el=document.getElementById('wfRound-'+b.dataset.round); if(el) el.scrollIntoView({behavior:'smooth',block:'center'});},400);
@@ -1658,12 +1829,12 @@ function renderPhases(phases){
 }
 
 /* ---------------- run ---------------- */
-async function runPhases(list,allowActive){
+async function runPhases(list,allowActive,deep){
   if(!state.eng){toast('Create an engagement first: reconx init -d example.com');return}
   try{
     const d=await api('/api/run',{method:'POST',headers:{'content-type':'application/json'},
       body:JSON.stringify({eng:state.eng,phases:list,allow_active:!!allowActive,active:!!allowActive,
-        deep:$('#deep')?$('#deep').checked:false})});
+        deep:deep||($('#deep')?$('#deep').checked:false)})});
     if(!d.ok) toast(d.message||'run refused'); else toast('Run started');
   }catch(e){toast(String(e.message||e))}
 }
@@ -1807,12 +1978,34 @@ async function loadFiles(){
   if(!state.eng) return;
   const d=await api('/api/artifacts?eng='+encodeURIComponent(state.eng));
   state.arts=d.files||[];
-  $('#artCount').textContent=`${state.arts.length} files`;
-  $('#files').innerHTML=state.arts.length?state.arts.map(f=>`
-    <div class="file" data-f="${esc(f.name)}">
-      <span class="nm">${esc(f.name)}</span>
-      <span class="cnt">${(f.lines!=null?f.lines.toLocaleString():f.size+' B')}</span>
-    </div>`).join(''):'<div class="empty-state">No artifacts yet — run a phase.</div>';
+  const byPhase={};
+  state.arts.forEach(f=>{
+    const key=f.phase==null?'0':String(f.phase);
+    (byPhase[key]=byPhase[key]||{label:f.phase_label||'Unassigned',items:[]}).items.push(f);
+  });
+  const phaseKeys=Object.keys(byPhase).sort((a,b)=>{
+    if(a==='0') return 1; if(b==='0') return -1; return Number(a)-Number(b);
+  });
+  const phaseNames=Object.fromEntries(state.arts.map(f=>[String(f.phase),f.phase_label]));
+  $('#artCount').textContent=`${state.arts.length} files · ${phaseKeys.length} phase${phaseKeys.length===1?'':'s'}`;
+  $('#files').innerHTML=state.arts.length?phaseKeys.map(key=>{
+    const group=byPhase[key];
+    const rounds=(phasesCache||[]).find(p=>String(p.id)===key);
+    const title=group.label;
+    return `<div class="art-group">
+      <div class="art-gh" data-g="${key}">
+        <span class="num">${key==='0'?'—':String(key).padStart(2,'0')}</span>
+        <span class="nm">${esc(title.replace(/^Phase \d+ — /,''))}</span>
+        ${rounds?`<span class="rno">${(rounds.rounds||[]).map(r=>'R'+r.round).join(' ')}</span>`:''}
+        <span class="cnt">${group.items.length}</span>
+      </div>
+      ${group.items.map(f=>`
+        <div class="file" data-f="${esc(f.name)}" title="${esc(f.phase_label||'')}">
+          <span class="nm">${esc(f.name)}</span>
+          <span class="cnt">${(f.lines!=null?f.lines.toLocaleString():f.size+' B')}</span>
+        </div>`).join('')}
+    </div>`;
+  }).join(''):'<div class="empty-state">No artifacts yet — run a phase.</div>';
   document.querySelectorAll('[data-f]').forEach(el=>el.onclick=()=>preview(el.dataset.f));
   if(!state.previewed && state.arts.length){
     const preferred=['alive.txt','subs_all.txt','urls_all.txt','secrets.txt','nuclei.txt'];
@@ -1829,6 +2022,7 @@ async function preview(name){
   const d=await api(`/api/artifact?eng=${encodeURIComponent(state.eng)}&name=${encodeURIComponent(name)}`);
   const art=state.arts.find(a=>a.name===name)||{};
   $('#prevName').textContent=name;
+  $('#prevPhase').textContent=art.phase_label?art.phase_label:'';
   $('#prevMeta').textContent=art.lines!=null?`${art.lines.toLocaleString()} lines`:
     (art.size?`${art.size} bytes`:'');
   $('#preview').textContent=d.preview||'(empty file)';
@@ -2874,6 +3068,38 @@ def _install_groups(scope: str, rounds: list[int]) -> list[dict]:
     return groups
 
 
+def _reconcile_engagements(base: Path, slug: str | None = None,
+                           owner: str | None = None) -> list[str]:
+    """Clear "running" markers left behind by a dead run, on demand.
+
+    Only the engagement being looked at (plus everything at boot) is touched; the phases
+    of a run that is actually in progress are kept, so the UI does not flicker.
+    """
+    keep: set[int] = set()
+    current = MANAGER.current or {}
+    if current.get("eng") and MANAGER.busy():
+        keep = {int(n) for n in (current.get("phases") or []) if str(n).isdigit()}
+    touched: list[str] = []
+    targets = []
+    if slug:
+        eng = _selected_eng(base, slug, owner=owner)
+        if eng:
+            targets = [eng]
+    else:
+        for row in Engagement.list_all(base):
+            if owner and str(row.get("owner") or "local").lower() != str(owner).lower():
+                continue
+            try:
+                targets.append(Engagement.find(base, row["slug"]))
+            except FileNotFoundError:
+                continue
+    for eng in targets:
+        active = keep if (current.get("eng") == eng.name) else set()
+        if eng.reconcile_running(active):
+            touched.append(eng.name)
+    return touched
+
+
 def _selected_eng(base: Path, slug: str | None,
                   owner: str | None = None) -> Engagement | None:
     """Resolve an engagement, refusing anything the caller does not own.
@@ -3137,6 +3363,9 @@ class Handler(BaseHTTPRequestHandler):
             rows = project_rows(self.base, current, owner=user.get("owner") or user["username"])
             return self._json({"projects": rows, "selected": current,
                                "total": len(rows)})
+        if path == "/api/plan":
+            return self._json({"ok": True, **plan_mod.summary(),
+                               "plan": plan_mod.load()})
         if path == "/api/notes":
             eng = _selected_eng(self.base, qs.get("eng", [None])[0],
                                 owner=user.get("owner") or user["username"])
@@ -3212,6 +3441,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "message": str(exc)}, 404)
             return self._bytes(data, extension_mod.filename(), "application/zip")
         if path == "/api/state":
+            _reconcile_engagements(self.base, qs.get("eng", [None])[0],
+                                   owner=user.get("owner") or user["username"])
             return self._json(self._state(int(qs.get("since", ["0"])[0] or 0),
                                           qs.get("eng", [None])[0],
                                           owner=user.get("owner") or user["username"]))
@@ -3226,8 +3457,13 @@ class Handler(BaseHTTPRequestHandler):
                     entry = {"name": rel, "size": file_path.stat().st_size}
                     if file_path.suffix in (".txt", ".jsonl", ".json", ".log"):
                         entry["lines"] = count_lines(file_path)
+                    entry.update(catalog_mod.describe(rel))
                     files.append(entry)
-            return self._json({"files": files[:400]})
+            files.sort(key=lambda f: (f["phase"] if f["phase"] is not None else 99, f["name"]))
+            return self._json({"files": files[:400],
+                               "groups": catalog_mod.grouped([f["name"] for f in files[:400]]),
+                               "phases": {str(n): phases_mod.PHASES[n]["name"]
+                                          for n in sorted(phases_mod.PHASES)}})
         if path == "/api/artifact":
             eng = _selected_eng(self.base, qs.get("eng", [None])[0], owner=user.get("owner") or user["username"])
             name = qs.get("name", [""])[0]
@@ -3340,6 +3576,7 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/projects/archive", "/api/ask", "/api/skill/install",
                          "/api/ingest", "/api/attack/run", "/api/tool/run", "/api/install",
                          "/api/notes/save", "/api/notes/delete", "/api/notes/preview",
+                         "/api/plan", "/api/plan/reset",
                          "/api/wordlists"}
         if path in write_actions and not self._csrf_ok(self._row):
             return self._json({"ok": False, "message": "missing or invalid CSRF token"}, 403)
@@ -3493,6 +3730,21 @@ class Handler(BaseHTTPRequestHandler):
             ok = self.auth.revoke_key(str(body.get("id", "")),
                                       None if user.get("role") == "admin" else user["username"])
             return self._json({"ok": ok}, 200 if ok else 404)
+        if path == "/api/plan":
+            if user.get("role") != "admin":
+                return self._json({"ok": False, "message": "admin only"}, 403)
+            saved = plan_mod.save(body.get("plan") or {})
+            self.auth.audit("plan_update", user["username"], self._client_ip(),
+                            phases=len(saved))
+            return self._json({"ok": True, "plan": saved})
+        if path == "/api/plan/reset":
+            if user.get("role") != "admin":
+                return self._json({"ok": False, "message": "admin only"}, 403)
+            preset = str(body.get("preset") or "default")
+            saved = plan_mod.reset(useful=(preset == "useful"))
+            self.auth.audit("plan_reset", user["username"], self._client_ip(),
+                            preset=preset)
+            return self._json({"ok": True, "plan": saved, "preset": preset})
         if path == "/api/notes/save":
             eng = _selected_eng(self.base, body.get("eng"),
                                 owner=user.get("owner") or user["username"])
@@ -3830,6 +4082,8 @@ def _phase_with_rounds(number: int) -> dict:
     rounds = [{"round": spec["round"], "title": spec["title"], "key": spec["key"]}
               for spec in workflow_mod.ROUNDS if spec["phase"] == number]
     meta["rounds"] = rounds
+    # the tools this phase will actually run, in order — the plan, not the code order
+    meta["tools"] = plan_mod.order_keys(number, list(plan_mod.STEPS.get(number, ())))
     if rounds:
         # the first round is the one this phase is "about"; the rest reuse it
         meta["round"] = rounds[0]["round"]
@@ -3896,6 +4150,13 @@ def serve(host: str = "127.0.0.1", port: int = 8787, base: Path | None = None,
     auth = Auth()
 
     Handler.base = base
+    # A server that comes back after a crash or a restart must not present the phases of
+    # the dead run as live: clear those markers once, before anyone connects.
+    try:
+        for row in Engagement.list_all(base):
+            Engagement.find(base, row["slug"]).reconcile_running(set())
+    except Exception:
+        pass
     Handler.profile = profile
     Handler.jobs = jobs
     Handler.token = token

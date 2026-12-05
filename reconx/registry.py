@@ -231,6 +231,10 @@ TOOLS: list[Tool] = [
          fallback="jsluice", weight="cheap"),
     Tool("trufflehog", ("trufflehog",), 8, "Verified secret detection (git + filesystem)",
          _go("github.com/trufflesecurity/trufflehog/v3@latest"), weight="heavy"),
+    Tool("js-recon", ("js-recon",), 8,
+         "All-in-one JS analysis: strings, endpoints, secrets, framework mapping",
+         {"npm": ["npm", "install", "-g", "@shriyanss/js-recon"]},
+         fallback="jsluice", weight="normal"),
     Tool("gitleaks", ("gitleaks",), 8, "Secret scanning for repos and directories",
          _go("github.com/gitleaks/gitleaks/v8@latest"), fallback="trufflehog", weight="normal"),
 

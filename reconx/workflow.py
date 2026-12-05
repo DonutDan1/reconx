@@ -95,7 +95,8 @@ ROUNDS: tuple[dict, ...] = (
             "the bundles, and read endpoints, parameters and keys out of them -- this is where "
             "undocumented routes surface."
         ),
-        "tools": ("subjs", "jsluice", "jsleak", "mantra", "katana"),
+        "tools": ("subjs", "jsluice", "jsleak", "mantra", "js-recon", "gitleaks",
+                  "trufflehog"),
         "counter": ("js_files.txt", "JS files"),
     },
     {
@@ -134,6 +135,8 @@ ROUNDS: tuple[dict, ...] = (
             "fuzzing."
         ),
         "tools": ("arjun", "x8", "qsreplace"),
+        # this round is a slice of phase 7, not the whole phase: never union it
+        "subset": True,
         "counter": ("params.txt", "Parameterised URLs"),
     },
     {
@@ -221,6 +224,24 @@ def _count(path: Path) -> int:
 ALIASES = {"nuclei-dast": "nuclei"}   # nuclei -dast is a mode, not a binary
 
 
+def _plan_order(keys: tuple[str, ...], phase: int | None, subset: bool = False) -> list[str]:
+    """Enabled tools for a phase, in the order the plan puts them.
+
+    The round's own tuple is not the whole story: a tool added to the phase (gitleaks,
+    js-recon) must appear in the round even though the tuple predates it. Union first,
+    then let the plan order and filter it.
+    """
+    from . import plan as plan_mod
+
+    if not phase:
+        return list(keys)
+    if subset:
+        return plan_mod.order_keys(phase, list(keys))
+    planned = list(plan_mod.STEPS.get(int(phase), ()))
+    merged = list(keys) + [k for k in planned if k not in keys]
+    return plan_mod.order_keys(phase, merged)
+
+
 def _tool_rows(keys: tuple[str, ...], phase: int | None = None,
                states: dict | None = None, ran: bool = False) -> list[dict]:
     """Availability for a round's tools, plus whether it can run on its own.
@@ -286,7 +307,8 @@ def build(eng) -> dict:
             "phase": phase_no,
             "phase_name": meta["name"],
             "active": bool(meta["active"]),
-            "tools": _tool_rows(spec["tools"], phase_no,
+            "tools": _tool_rows(_plan_order(spec["tools"], phase_no,
+                                            bool(spec.get("subset"))), phase_no,
                                 (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
                                 ran=(phase_meta.get(str(phase_no)) or {}).get("status")
                                     in ("done", "failed", "skipped")),
@@ -294,7 +316,8 @@ def build(eng) -> dict:
             "done": _count(artifacts / filename) > 0,
             # how many of this round's tools are missing but installable — drives the
             # per-round "Install missing (n)" button
-            "missing": sum(1 for row in _tool_rows(spec["tools"], phase_no,
+            "missing": sum(1 for row in _tool_rows(_plan_order(spec["tools"], phase_no,
+                                                              bool(spec.get("subset"))), phase_no,
                                                    (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
                                                    ran=(phase_meta.get(str(phase_no)) or {}).get("status")
                                                        in ("done", "failed", "skipped"))

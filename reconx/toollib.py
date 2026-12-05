@@ -151,6 +151,20 @@ TOOLS: dict[str, ReconTool] = {
                "backups.txt", timeout=1800, cap=40, clean="urls",
                note="level 3 = common backup extensions, --no-text trims the banner"),
 
+    "trufflehog": _t("trufflehog", 8, "jsdir",
+                     ["trufflehog", "filesystem", "{input}", "--no-update", "--json"],
+                     "secrets_trufflehog.jsonl", timeout=1800,
+                     note="verifies each secret against the provider API"),
+    "gitleaks": _t("gitleaks", 8, "jsdir",
+                   ["gitleaks", "dir", "{input}", "--no-banner", "--no-color",
+                    "-f", "json", "-r", "{out}"], "secrets.txt",
+                   timeout=900, clean="urls",
+                   note="offline scan of the project's js_downloads/ directory"),
+    "js-recon": _t("js-recon", 8, "jsdir",
+                   ["js-recon", "strings", "-d", "{input}", "-e", "-s",
+                    "-o", "{out}"], "js_endpoints.txt", timeout=1800,
+                   note="strings + endpoints + secret leads from a JS directory"),
+
     # ---- round 10: infrastructure
     "naabu": _t("naabu", 11, "alive", ["naabu", "-list", "{input}", "-silent", "-top-ports",
                                        "1000"], "ports_open.txt", timeout=1800, cap=100),
@@ -187,6 +201,10 @@ def _inputs(ctx, tool: ReconTool, target: str | None) -> list[str]:
 
     if tool.source == "domain":
         return [ctx.domain]
+
+    if tool.source == "jsdir":
+        # gitleaks / js-recon read the files phase 8 already downloaded
+        return ["__jsdir__"]
 
     source_file = {
         "subs": "subs_all.txt", "alive": "alive.txt", "urls": "urls_all.txt",
@@ -229,7 +247,14 @@ def run(ctx, key: str, target: str | None = None) -> dict:
                           f"{phase_hint.get(tool.phase, 'the earlier phases')} first"]}
 
     in_file: Path = ctx.path(f".tool_{key}_in.txt")
-    write_lines(in_file, inputs)
+    if inputs == ["__jsdir__"]:
+        # the tools take a directory; there is nothing to list
+        in_file = ctx.artifacts / "js_downloads"
+        if not in_file.exists():
+            return {"count": 0, "artifacts": [], "tools": [],
+                    "notes": [f"no downloaded JS yet — run phase 8 first ({in_file})"]}
+    else:
+        write_lines(in_file, inputs)
     out_name = f"tool_{key}.txt"
 
     # Two shapes of tool: most print results on stdout, a few insist on writing a file
@@ -260,7 +285,8 @@ def run(ctx, key: str, target: str | None = None) -> dict:
             existing = read_lines(ctx.path(out_name), limit=200_000)
             write_lines(ctx.path(out_name), existing + read_lines(raw_out, limit=200_000))
     finally:
-        in_file.unlink(missing_ok=True)
+        if in_file.is_file():
+            in_file.unlink(missing_ok=True)
         if raw_out:
             raw_out.unlink(missing_ok=True)
 

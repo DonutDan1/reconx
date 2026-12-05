@@ -183,6 +183,12 @@ def run(
     # Phases depend on each other (5 merges what 1 found), so they always run in numeric
     # order no matter what order a caller passes — the UI, the API and the CLI included.
     numbers = sorted(dict.fromkeys(int(n) for n in numbers))
+    # A previous run that died left phases "running". Clear those before we start, but
+    # keep the phases of *this* run as they are (they are about to be set again anyway).
+    try:
+        eng.reconcile_running(set(numbers))
+    except Exception:
+        pass
     report = RunReport(eng=eng.name, domain=eng.domain, profile=gov.profile.name,
                        requested=numbers)
     emit({"kind": "run_start", "eng": eng.name, "domain": eng.domain,
@@ -191,6 +197,8 @@ def run(
     for number in numbers:
         if cancel is not None and cancel.is_set():
             break
+        # the plan is per phase: which tools are on, and in what order
+        ctx.phase = number
         emit({"kind": "phase_start", "phase": number,
               "name": phases_mod.PHASES[number]["name"]})
         try:

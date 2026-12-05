@@ -60,6 +60,8 @@ PROVIDER_KEY_NAMES = ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
                       "OPENROUTER_API_KEY", "RECONX_LLM_KEY")
 
 DEFAULTS: dict = {
+    # which tools run, in what order, per phase (see reconx/plan.py)
+    "plan": {},
     "ratelimit": {
         "profile": "auto", "jobs": 0, "ffuf_threads": 0, "httpx_threads": 0,
         "naabu_rate": 0, "nuclei_rate": 0, "katana_concurrency": 0,
@@ -162,8 +164,12 @@ class Settings:
         merged = json.loads(json.dumps(DEFAULTS))         # deep copy of defaults
         for section, values in (raw or {}).items():
             if section in merged and isinstance(values, dict):
-                merged[section].update({k: v for k, v in values.items()
-                                        if k in merged[section]})
+                if not merged[section]:
+                    # schema-less section (the tool plan): keys are phase numbers
+                    merged[section] = dict(values)
+                else:
+                    merged[section].update({k: v for k, v in values.items()
+                                            if k in merged[section]})
         self.data = merged
         self._sig = self.signature
 

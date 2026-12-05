@@ -137,7 +137,7 @@ Wordlists are looked up in `$RECONX_WORDLIST_DIR`, `./wordlists`,
 | 5 | Merge, resolve, alive | in-scope HTTP | httpx, whatweb, gowitness (eyewitness) |
 | 6 | Virtual hosts | `--active` | ffuf `Host: FUZZ`, hosthunter |
 | 7 | URLs & endpoints | in-scope HTTP | waybackurls, gau, gauplus, katana, gospider, hakrawler, arjun |
-| 8 | JavaScript & secrets | in-scope HTTP | subjs, jsluice, jsleak, source maps, trufflehog, regex sweep |
+| 8 | JavaScript & secrets | in-scope HTTP | subjs, jsluice, jsleak, mantra, js-recon, gitleaks, trufflehog, source maps, regex sweep |
 | 9 | Directories & sensitive files | `--active` | feroxbuster (ffuf), bfac, roboxtractor, github-endpoints |
 | 10 | GitHub & source intel | none | gitdorker, trufflehog github, metafinder (needs `GITHUB_TOKEN`) |
 | 11 | Ports & services | `--active` | naabu, nmap -sV |
@@ -564,7 +564,9 @@ Four views behind one header — **Overview**, **Artifacts**, **Tips**, **Explai
 - **Overview** — a stat strip (subdomains / live hosts / URLs / parameters / secrets /
   takeovers / scanner hits), the thirteen phase cards with status, result count and
   duration, and a human-readable run log that flags non-zero exits in red.
-- **Artifacts** — every artifact with its line count; the most useful one opens
+- **Artifacts** — grouped by the phase that produced each file (with the workflow round
+  chips on the group header), line counts, and the file's phase also shown next to its
+  name in the preview; the most useful one opens
   automatically, and any file can be sent straight to the explainer.
 - **Tips** — the 22 finding-class cards, grouped by category, filterable.
 - **Explain** — pick an artifact, paste a finding, or triage the whole engagement.
@@ -682,6 +684,28 @@ and every run button runs exactly the phase behind that round.
 
 Counters are read from the engagement's artifacts on each load, never cached in the
 browser, so "0" always means "no artifact on disk".
+
+## The tool plan: which tools run, in what order
+
+Settings → **Tool plan** is the control room for the 58 tool invocations behind the
+phases. Every phase lists its tools with a checkbox and an order number:
+
+- **Unticked = never invoked.** The gate lives in `Ctx.on()`, which every phase now uses
+  instead of `registry.available()`, so a disabled tool is skipped in phase runs, in
+  single-tool runs from the Workflow cards, and in the attack sweep.
+- **↑ / ↓ reorders** the tools of the phases whose tools are independent — 1 (passive
+  subdomains), 9 (content discovery), 11 (ports), 12 (vulnerability scan), 13 (takeover).
+  Phases that pipe one tool into the next keep their dependency order and label themselves
+  "fixed dependency order".
+- **Presets.** *Reset to default* restores the order the phase code uses; *Use most useful
+  chain* keeps only what makes the next phase possible (subfinder → assetfinder → crt.sh,
+  puredns → dnsx, katana → gau → arjun, feroxbuster → bfac, naabu → nmap, nuclei).
+- **It is the same plan everywhere.** Overview shows each phase's planned tools (as
+  `pending` chips before the first run), Workflow rounds list them in plan order, and the
+  engine honours it because the plan is read at call time, not cached in the UI.
+
+The plan is one host-wide settings section (`plan` in `settings.json`), so a CLI run obeys
+the same choices the dashboard shows. Editing it requires admin.
 
 ## Notes: the Markdown notebook
 

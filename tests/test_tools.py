@@ -68,7 +68,7 @@ class TestReconRecipes(unittest.TestCase):
                 self.assertEqual(tool.argv[0], tool.binary)
 
     def test_sources_are_known_and_targets_are_artifacts(self):
-        allowed = {"domain", "subs", "alive", "urls", "params", "js", "none"}
+        allowed = {"domain", "subs", "alive", "urls", "params", "js", "jsdir", "none"}
         for key, tool in toollib.TOOLS.items():
             with self.subTest(tool=key):
                 self.assertIn(tool.source, allowed)
@@ -615,6 +615,118 @@ class TestNeedsKeyState(unittest.TestCase):
         from reconx import settings
 
         self.assertFalse(settings.sync_pdcp_credentials(""))
+
+
+
+class TestJsPhaseTools(unittest.TestCase):
+    """Phase 8 scans the whole JS bundle: jsluice, gitleaks, js-recon, trufflehog."""
+
+    def test_every_requested_scanner_is_in_the_phase_plan(self):
+        from reconx import plan
+
+        phase8 = plan.STEPS[8]
+        for key in ("jsluice", "trufflehog", "mantra", "gitleaks", "js-recon"):
+            with self.subTest(tool=key):
+                self.assertIn(key, phase8)
+
+    def test_gitleaks_and_js_recon_are_registered(self):
+        from reconx import registry
+
+        for key in ("gitleaks", "js-recon"):
+            with self.subTest(tool=key):
+                tool = registry.get(key)
+                self.assertIsNotNone(tool)
+                self.assertEqual(tool.phase, 8)
+
+    def test_gitleaks_exit_code_is_neutralised(self):
+        """gitleaks exits 1 when it *finds* something — that is a success for us."""
+        import inspect
+
+        from reconx import phases
+
+        source = inspect.getsource(phases.phase8_js)
+        self.assertIn('"--exit-code", "0"', source)
+
+    def test_js_recon_takes_a_string_path(self):
+        import inspect
+
+        from reconx import phases
+
+        source = inspect.getsource(phases.phase8_js)
+        self.assertIn("str(base)", source, "a PosixPath is not JSON serialisable in argv")
+
+    def test_gitleaks_json_is_parsed_into_secret_rows(self):
+        import json, tempfile
+        from pathlib import Path
+
+        from reconx import phases
+
+        path = Path(tempfile.mkdtemp()) / "gl.json"
+        path.write_text(json.dumps([{
+            "RuleID": "github-pat", "File": "/x/app.js", "StartLine": 1,
+            "Match": "ghp_abc", "Secret": "ghp_abc",
+        }]))
+        rows = phases.parse_gitleaks(path)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("github-pat", rows[0])
+        self.assertIn("app.js:1", rows[0])
+
+    def test_js_recon_outputs_are_parsed(self):
+        import json, tempfile
+        from pathlib import Path
+
+        from reconx import phases
+
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "urls.json").write_text(json.dumps(
+            {"urls": ["https://a.example/x"], "paths": ["/api/v1/users"]}))
+        (tmp / "log.txt").write_text(
+            "[i] Found 2 JS files\n[✓] Found Stripe API Key in /tmp/app.js\n"
+            "[✓] Found 1 secrets\n")
+        urls, paths, leads = phases.parse_js_recon(tmp / "urls.json", tmp / "log.txt")
+        self.assertEqual(urls, ["https://a.example/x"])
+        self.assertEqual(paths, ["/api/v1/users"])
+        self.assertEqual(len(leads), 1)
+        self.assertIn("Stripe API Key", leads[0])
+
+    def test_trufflehog_jsonl_is_parsed(self):
+        import json, tempfile
+        from pathlib import Path
+
+        from reconx import phases
+
+        path = Path(tempfile.mkdtemp()) / "th.jsonl"
+        path.write_text(json.dumps({"DetectorName": "Github", "Raw": "ghp_x",
+                                    "SourceMetadata": {"Data": {"Filesystem": {"file": "/a/b.js"}}}}) + "\n")
+        rows = phases.parse_trufflehog(path)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("Github", rows[0])
+
+
+class TestDirScanFallback(unittest.TestCase):
+    def test_phase9_offers_deep_and_max_dir_hosts(self):
+        import inspect
+
+        from reconx import phases
+
+        source = inspect.getsource(phases.phase9_dirs)
+        self.assertIn("more_hosts", source)
+        self.assertIn("--max-dir-hosts", source)
+        self.assertIn("--deep", source)
+
+    def test_cli_flag_exists_and_feeds_the_cap(self):
+        from reconx import cli
+
+        self.assertEqual(cli._parse_caps(["dir_hosts=4"])["dir_hosts"], 4)
+        self.assertEqual(cli._parse_caps(None, 25)["dir_hosts"], 25)
+        # the explicit --cap still wins
+        self.assertEqual(cli._parse_caps(["dir_hosts=4"], 25)["dir_hosts"], 4)
+
+    def test_dashboard_has_the_deep_button(self):
+        from reconx import dashboard
+
+        self.assertIn("data-deep=", dashboard.PAGE)
+        self.assertIn("Scan ${st.more_hosts} more", dashboard.PAGE)
 
 
 if __name__ == "__main__":

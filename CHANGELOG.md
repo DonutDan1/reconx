@@ -3,6 +3,86 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.27.0]
+
+### Added
+- **Phase 8 now scans the whole JavaScript bundle from round 8**, not a sample of it, and
+  five scanners report into one place:
+  - `jsluice` (secrets + URLs, already there), `jsleak`, `mantra` (no longer gated behind
+    `--deep`),
+  - **`gitleaks`** — offline scan of the downloaded files. It exits 1 when it *finds*
+    something, so the recipe passes `--exit-code 0`: a finding is a result, not a failure.
+  - **`js-recon`** (`js-recon strings -d <dir> -e -s`) — strings, endpoints and secret
+    leads; new artifact `js_endpoints.txt` holds the absolute URLs and relative API paths
+    it extracts.
+  - `trufflehog`, whose JSONL is now folded into `secrets.txt` instead of sitting in its
+    own file.
+- `secrets.txt` is written **after** every scanner has contributed (sweep, jsluice,
+  jsleak, gitleaks, js-recon, trufflehog), so it is the one file to read. Secret values
+  from gitleaks/js-recon stay masked — they are leads to confirm at the reported line.
+- **Phase 9 has a dir-scan fallback.** When the host cap leaves hosts unscanned the phase
+  reports `more_hosts`, the note says which flag reaches them, and the Overview card grows
+  a **"Scan N more"** button that re-runs phase 9 with `--deep` (cap 40). On the CLI:
+  `reconx run --phases 9 --max-dir-hosts 120` (also accepted by `reconx phase`).
+
+### Fixed
+- `js-recon` was handed a `PosixPath` where its parser wanted a string, failing the phase
+  with `Object of type PosixPath is not JSON serializable`.
+
+## [0.26.1]
+
+### Fixed
+- **A single-phase run looked like it ran the whole workflow.** Two causes, both fixed:
+  - The live event stream was a 3,000-entry buffer that survived between runs, so the log
+    panel for "phase 9" still showed the subfinder/httpx/nuclei lines from earlier runs.
+    A run now starts with an empty stream.
+  - Phases kept the `running` marker left by a killed tool, a stop or a service restart
+    (production had 2, 5 and 9 stuck since the previous day). Such phases are now marked
+    `interrupted` — at boot, before every run, and after a run ends — while the phases of
+    the run actually in progress are left alone.
+- Phase notes no longer leak: `ctx.notes` is cleared per phase, so phase 3's asnmap remark
+  stops appearing on phase 4's card.
+- Tests pin the scope of a run: `run --phases 9` calls phase 9 only, `run` over all phases
+  emits one `phase_start` per phase in order, and untouched phases get no status at all.
+
+## [0.26.0]
+
+### Added
+- **The Artifacts view is grouped by the phase that produced each file.** Each group
+  header carries the phase number, its name, the workflow round(s) it backs and a count;
+  groups are ordered by phase with hand-made files in a last "Unassigned" bucket, and the
+  preview header shows the producing phase next to the filename.
+- `reconx/catalog.py` owns the artifact→phase table (exact names, per-host prefixes such
+  as `dirs_<host>.txt`, and phase-owned directories like `screenshots/` and `downloads/`).
+  A test walks `phases.py` and fails if a phase starts writing a file the table does not
+  know, so the mapping cannot drift from the code.
+- `/api/artifacts` entries now carry `phase` and `phase_label`, plus a `groups` map and the
+  phase titles, so any client can render the same grouping.
+
+## [0.25.0]
+
+### Added
+- **Tool plan: pick the tools, pick the order.** Settings → *Tool plan* lists every phase
+  with a checkbox per tool and ↑/↓ ordering. Unticked means reconx never invokes that tool —
+  in the phase, in a single-tool run, anywhere — because the gate (`ctx.on`) replaced every
+  `registry.available()` call inside the phases. The order applies to the phases whose tools
+  are independent (1, 9, 11, 12, 13); the rest keep their dependency order and say so.
+- **Two presets:** *default* (the order the phase code uses) and *most useful chain* (what
+  makes the next phase possible: subfinder → assetfinder → crt.sh, puredns → dnsx, …).
+  Both write the plan, not a hidden mode.
+- The plan is reflected in **Overview** (each phase card lists its planned tools, with
+  `pending` chips before the first run) and in **Workflow** (rounds show the enabled tools
+  in plan order; disabled ones disappear rather than showing as "not installed").
+- **Settings sections collapse.** Every card is a `<details>` with the section title as the
+  summary; the first opens by default. Nothing else about the page changed.
+
+### Fixed
+- `asnmap` was only ever asked about the host it was pointed at, which returns the CDN's
+  ASN — or nothing on an apex with no A record. Phase 3 now asks for the registrable domain
+  first and, if that yields no ASN, maps the IPs already discovered (`-i`).
+- `Settings.load()` dropped sections it did not have a schema for, so a saved tool plan
+  vanished on the next read. Schema-less sections are now kept verbatim.
+
 ## [0.24.1]
 
 ### Fixed

@@ -163,6 +163,29 @@ class Engagement:
             entry["finished"] = time.time()
         self.save()
 
+    def reconcile_running(self, keep: set[int] | None = None) -> list[int]:
+        """Phases marked "running" with no run behind them are interrupted, not running.
+
+        A dashboard restart, a killed tool or a crash leaves the marker in place; the UI
+        then paints half the workflow as live and a fresh run looks like it re-ran
+        everything. Only phases in ``keep`` (the phases of the run in progress) stay
+        "running".
+        """
+        keep = keep or set()
+        changed: list[int] = []
+        for key, entry in (self.meta.get("phases") or {}).items():
+            try:
+                number = int(key)
+            except (TypeError, ValueError):
+                continue
+            if entry.get("status") == "running" and number not in keep:
+                entry["status"] = "interrupted"
+                entry["finished"] = entry.get("finished") or time.time()
+                changed.append(number)
+        if changed:
+            self.save()
+        return changed
+
     def phase_status(self, phase: int) -> str:
         return self.meta.get("phases", {}).get(str(phase), {}).get("status", "pending")
 

@@ -116,9 +116,11 @@ def _event_printer(verbose: bool = False):
     return on_event
 
 
-def _parse_caps(pairs: list[str] | None) -> dict:
-    """--cap dir_hosts=20 --cap js_downloads=500"""
+def _parse_caps(pairs: list[str] | None, max_dir_hosts: int | None = None) -> dict:
+    """--cap dir_hosts=20 --cap js_downloads=500 (or --max-dir-hosts 20)"""
     out: dict[str, int] = {}
+    if max_dir_hosts:
+        out["dir_hosts"] = int(max_dir_hosts)
     for pair in pairs or []:
         if "=" not in pair:
             continue
@@ -479,7 +481,8 @@ def cmd_run(args) -> int:
     report = engine.run(
         eng, numbers, profile=args.profile, jobs=args.jobs, deep=args.deep,
         active=args.active, inject=args.inject, dry_run=args.dry_run,
-        caps=_parse_caps(getattr(args, "cap", None)),
+        caps=_parse_caps(getattr(args, "cap", None),
+                         getattr(args, "max_dir_hosts", None)),
         on_event=_event_printer(args.verbose),
     )
 
@@ -1060,6 +1063,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--dry-run", action="store_true", help="print commands without executing")
     r.add_argument("--cap", action="append", metavar="KEY=N",
                    help="override a phase cap, e.g. --cap dir_hosts=20")
+    r.add_argument("--max-dir-hosts", type=int, default=None, metavar="N",
+                   help="hosts phase 9 may scan (shortcut for --cap dir_hosts=N)")
     r.add_argument("--verbose", "-v", action="store_true")
     r.set_defaults(func=cmd_run)
 
@@ -1073,6 +1078,7 @@ def build_parser() -> argparse.ArgumentParser:
     ph.add_argument("--inject", action="store_true")
     ph.add_argument("--dry-run", action="store_true")
     ph.add_argument("--cap", action="append", metavar="KEY=N")
+    ph.add_argument("--max-dir-hosts", type=int, default=None, metavar="N")
     ph.add_argument("--verbose", "-v", action="store_true")
     ph.set_defaults(func=cmd_phase, phases="")
 
