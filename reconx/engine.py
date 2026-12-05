@@ -177,6 +177,9 @@ def run(
                     extra_env=user_env, cancel=cancel)
     ctx = phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=deep, active=active,
                          inject=inject, opts={"caps": caps or {}})
+    # Phases depend on each other (5 merges what 1 found), so they always run in numeric
+    # order no matter what order a caller passes — the UI, the API and the CLI included.
+    numbers = sorted(dict.fromkeys(int(n) for n in numbers))
     report = RunReport(eng=eng.name, domain=eng.domain, profile=gov.profile.name,
                        requested=numbers)
     emit({"kind": "run_start", "eng": eng.name, "domain": eng.domain,

@@ -3401,19 +3401,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _phases_in_workflow_order() -> list[dict]:
-    """Phases ordered the way the workflow runs them, then the extras.
+    """Phases in numeric order, 1..n, each carrying the round(s) it backs.
 
-    Overview used to sort by phase number, which reads 1,2,3,4,5 while the workflow runs
-    1,5,2,8,7,9,11,12 — same tools, contradictory order. Sorting by the first round that
-    drives a phase makes the two views agree; phases no round uses (infrastructure, WAF,
-    vhosts, GitHub, takeover, attack sweep) follow in numeric order.
+    Overview reads like the phase list a human expects (1, 2, 3, …) while still naming the
+    workflow round on every card. Rounds themselves are also strictly ascending; the two
+    views differ only in unit, never in order.
     """
-    rows = [_phase_with_rounds(n) for n in sorted(phases_mod.PHASES)]
-    rounds = [row for row in rows if row.get("rounds")]
-    extras = [row for row in rows if not row.get("rounds")]
-    rounds.sort(key=lambda row: row["rounds"][0]["round"])
-    extras.sort(key=lambda row: row["id"])
-    return rounds + extras
+    return [_phase_with_rounds(n) for n in sorted(phases_mod.PHASES)]
 
 
 def _phase_with_rounds(number: int) -> dict:

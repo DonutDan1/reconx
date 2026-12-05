@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "reconx capture",
-  "version": "0.22.1",
+  "version": "0.22.2",
   "description": "Capture the pages and XHR endpoints you browse and send them to a reconx engagement on your server.",
   "permissions": [
     "storage",

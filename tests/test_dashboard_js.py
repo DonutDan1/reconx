@@ -204,16 +204,19 @@ class TestServeLifecycle(unittest.TestCase):
 class TestOverviewMatchesWorkflow(unittest.TestCase):
     """Overview and Workflow must describe the same units in the same order."""
 
-    def test_phases_are_ordered_like_the_rounds(self):
+    def test_phases_are_ordered_numerically(self):
         from reconx import dashboard
 
         rows = dashboard._phases_in_workflow_order()
-        with_rounds = [r["id"] for r in rows if r.get("rounds")]
-        self.assertEqual(with_rounds[:8], [1, 5, 2, 8, 7, 9, 11, 12])
-        with_rounds.sort(key=lambda pid: next(r["rounds"][0]["round"] for r in rows if r["id"] == pid))
-        self.assertEqual(with_rounds, [1, 5, 2, 8, 7, 9, 11, 12], "round order must be ascending")
-        extras = [r["id"] for r in rows if not r.get("rounds")]
-        self.assertEqual(extras, sorted(extras), "phases without a round follow in numeric order")
+        ids = [row["id"] for row in rows]
+        self.assertEqual(ids, sorted(ids), "Overview lists phases 1..n in order")
+        self.assertEqual(ids, list(range(1, len(ids) + 1)))
+
+    def test_rounds_are_strictly_ascending(self):
+        from reconx import workflow
+
+        numbers = [spec["round"] for spec in workflow.ROUNDS]
+        self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
 
     def test_a_phase_carries_every_round_that_uses_it(self):
         from reconx import dashboard
@@ -332,6 +335,33 @@ class TestRunAllPhases(unittest.TestCase):
                 if value not in numbers:
                     numbers.append(value)
         self.assertEqual(numbers, [3, 5, 7, 9])
+
+
+
+class TestPhaseOrdering(unittest.TestCase):
+    """Order is not cosmetic: phase 5 merges what phase 1 wrote."""
+
+    def test_engine_runs_phases_in_numeric_order_whatever_it_is_given(self):
+        import inspect
+
+        from reconx import engine
+
+        source = inspect.getsource(engine.run)
+        self.assertIn("numbers = sorted(dict.fromkeys", source)
+
+    def test_cli_resolves_phase_specs_sorted(self):
+        from reconx import engine as engine_mod
+
+        self.assertEqual(engine_mod.resolve_phases("5,1,3", False, False), [1, 3, 5])
+        self.assertEqual(engine_mod.resolve_phases("3-5", False, False), [3, 4, 5])
+
+    def test_overview_phases_and_rounds_both_ascend(self):
+        from reconx import dashboard, workflow
+
+        ids = [row["id"] for row in dashboard._phases_in_workflow_order()]
+        self.assertEqual(ids, list(range(1, len(ids) + 1)))
+        rounds = [spec["round"] for spec in workflow.ROUNDS]
+        self.assertEqual(rounds, list(range(1, len(rounds) + 1)))
 
 
 if __name__ == "__main__":

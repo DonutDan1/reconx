@@ -3,6 +3,18 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.22.2]
+
+### Changed
+- Overview lists phases **1..n in numeric order** again, while still labelling every card
+  with the workflow round it backs (`01 ROUND 1`, `05 ROUND 2 · ROUND 4 · ROUND 6`). Round
+  ordering and phase ordering no longer fight: each view is ascending in its own unit.
+
+### Fixed
+- The engine sorts phase numbers before running (`5,1,3` → `1,3,5`) instead of trusting the
+  caller: phase 5 merges what phase 1 wrote, so a custom order silently produced empty
+  artifacts. The dashboard, the API and the CLI all reach the same order now.
+
 ## [0.22.1]
 
 ### Fixed
