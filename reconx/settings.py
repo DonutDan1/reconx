@@ -38,6 +38,24 @@ KEY_NAMES = (
 LLM_FIELDS = ("provider", "model", "base_url")
 
 # Keys the explainer can pick up directly (mirrors explain.PROVIDERS key_env).
+# What each key unlocks, shown under its field in Settings. A tool that silently needs
+# an external key is the worst kind of "broken", so the UI says which one it is.
+KEY_HINTS = {
+    "PDCP_API_KEY": "ProjectDiscovery cloud key — unlocks asnmap (ASN → CIDR), "
+                    "chaos and subfinder's -all sources. Free at cloud.projectdiscovery.io",
+    "GITHUB_TOKEN": "github-subdomains, github-endpoints, trufflehog (higher rate limit)",
+    "GITLAB_TOKEN": "GitLab source search in phase 10",
+    "SHODAN_API_KEY": "Shodan lookups in the infrastructure phase",
+    "CENSYS_API_ID": "Censys host search (used with the secret below)",
+    "CENSYS_API_SECRET": "Censys secret, paired with CENSYS_API_ID",
+    "SECURITYTRAILS_API_KEY": "Extra passive subdomain sources",
+    "OPENAI_API_KEY": "AI explainer (provider openai)",
+    "DEEPSEEK_API_KEY": "AI explainer (provider deepseek)",
+    "ANTHROPIC_API_KEY": "AI explainer (provider anthropic)",
+    "OPENROUTER_API_KEY": "AI explainer (provider openrouter)",
+    "RECONX_LLM_KEY": "AI explainer with any provider",
+}
+
 PROVIDER_KEY_NAMES = ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
                       "OPENROUTER_API_KEY", "RECONX_LLM_KEY")
 
@@ -64,6 +82,35 @@ BOUNDS = {
     "max_concurrent_runs": (1, 1),   # serial by design: one run at a time
 }
 
+
+
+# ProjectDiscovery tools share one credential file (~/.pdcp/credentials.yaml, owned by the
+# `pdcp` package). asnmap v1.1.1 ignores PDCP_API_KEY in the environment and prompts on a
+# terminal it does not have, so a key pasted in Settings is also written there.
+PDCP_SERVER = "api.projectdiscovery.io"
+
+
+def pdcp_cred_path() -> Path:
+    return Path.home() / ".pdcp" / "credentials.yaml"
+
+
+def sync_pdcp_credentials(key: str) -> bool:
+    """Write the shared PDCP credential file for the given key. Returns True on success."""
+    key = (key or "").strip()
+    if not key:
+        return False
+    path = pdcp_cred_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = (f"- api-key: {key}\n"
+                f"  server: {PDCP_SERVER}\n")
+        tmp = path.with_suffix(".yaml.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        return True
+    except OSError:
+        return False
 
 def _home() -> Path:
     base = os.environ.get("RECONX_HOME") or str(Path.home() / ".local" / "share" / "reconx")
@@ -151,6 +198,7 @@ class Settings:
             "llm": {**llm, "api_key_set": bool(self.key("RECONX_LLM_KEY")
                                                or any(self.key(name) for name in PROVIDER_KEY_NAMES))},
             "key_names": list(KEY_NAMES),
+            "key_hints": {name: KEY_HINTS.get(name, "") for name in KEY_NAMES},
             "llm_fields": list(LLM_FIELDS),
         }
 
@@ -179,6 +227,8 @@ class Settings:
             return False
         self.data.setdefault("keys", {})[name] = (value or "").strip()
         self.save()
+        if name == "PDCP_API_KEY" and value:
+            sync_pdcp_credentials(value)
         return True
 
     def update_llm(self, values: dict) -> dict:

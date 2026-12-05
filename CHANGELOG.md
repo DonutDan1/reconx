@@ -3,6 +3,37 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.24.1]
+
+### Fixed
+- **Phase 9 scanners were hitting port 80.** `Scope.filter_hosts()` returned the *normalised*
+  host, so `https://api.example.com:8443` became `api.example.com` before phase 9 built its
+  commands. feroxbuster answered `ERROR: Could not connect to any target provided`, bfac
+  scanned a URL that had neither scheme nor port and only printed its banner, and ffuf
+  built `http://host:80/FUZZ`. The scope check still runs on the bare host; the original
+  line, with scheme and port, is what gets passed on.
+- `bfac` now runs against the URLs phase 9 actually discovered (`-L`, 40 max) with
+  `--no-text -xsc 404,500`, so `backup_files.txt` contains findings instead of 6 KB of
+  ASCII art and progress spinner. Zero findings now means zero.
+- `dirsearch` recipe used `--format`, which does not exist (argparse exit 2) and wrote its
+  report to a file the runner never read. It now uses `-O plain -o <file>`, and the
+  per-tool runner extracts URLs from status-decorated report lines.
+- `feroxbuster` recipe had no `-w` (it refuses to run without a wordlist) and let blank
+  padding lines into the artifact; both fixed, and the phase falls back to `dirsearch` on
+  the same host list when feroxbuster produces nothing.
+- `archive_hosts` for waybackurls/hakrawler is reduced back to bare hostnames, which is
+  what those tools build URLs from.
+
+### Added
+- **API keys now explain themselves in Settings.** Each key row carries a hint naming the
+  tools it unlocks — `PDCP_API_KEY` explicitly mentions asnmap, chaos and subfinder's
+  `-all` sources.
+- Pasting `PDCP_API_KEY` also writes `~/.pdcp/credentials.yaml` (0600) — the file the
+  ProjectDiscovery `pdcp` package reads, since asnmap 1.1.1 ignores the environment
+  variable and prompts on a TTY it does not have.
+- New tool state `needs-key`: a tool that stops at an API-key prompt is reported as
+  such (with the fix in the phase note) instead of looking like a crash.
+
 ## [0.24.0]
 
 ### Added

@@ -21,6 +21,8 @@ Design rules
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +41,7 @@ class ReconTool:
     timeout: int = 900
     cap: int = 2000
     note: str = ""
+    clean: str = ""             # "urls" = keep only the URLs found in the output
 
     @property
     def binary(self) -> str:
@@ -51,10 +54,19 @@ class ReconTool:
         return bool(tool and tool.available)
 
 
+def _wl(ctx, kind: str) -> str:
+    """Wordlist path for single-tool runs (falls back to the phase's own choice)."""
+    try:
+        path = ctx.wl(kind)
+    except Exception:
+        path = None
+    return str(path or "")
+
+
 def _t(key: str, phase: int, source: str, argv, target: str, *, timeout: int = 900,
-       cap: int = 2000, note: str = "") -> ReconTool:
+       cap: int = 2000, note: str = "", clean: str = "") -> ReconTool:
     return ReconTool(key=key, phase=phase, source=source, argv=tuple(argv),
-                     target=target, timeout=timeout, cap=cap, note=note)
+                     target=target, timeout=timeout, cap=cap, note=note, clean=clean)
 
 
 TOOLS: dict[str, ReconTool] = {
@@ -126,11 +138,18 @@ TOOLS: dict[str, ReconTool] = {
 
     # ---- round 9: content
     "feroxbuster": _t("feroxbuster", 9, "alive",
-                      ["feroxbuster", "--stdin", "--silent", "-d", "2"], "dirs.txt",
-                      timeout=1800, cap=4),
+                      ["feroxbuster", "--stdin", "-w", "{webwl}", "-t", "20", "-d", "2",
+                       "-k", "--silent", "--no-state",
+                       "-x", "php,html,json,js,txt,bak,old,zip,tar,gz"],
+                      "dirs.txt", timeout=1800, cap=4, clean="urls"),
     "dirsearch": _t("dirsearch", 9, "alive",
-                    ["dirsearch", "-l", "{input}", "--format", "plain", "-q"],
-                    "dirs.txt", timeout=1800, cap=4),
+                    ["dirsearch", "-l", "{input}", "--full-url", "-q", "-O", "plain",
+                     "-o", "{out}"],
+                    "dirs.txt", timeout=1800, cap=4, clean="urls"),
+    "bfac": _t("bfac", 9, "alive",
+               ["bfac", "-L", "{input}", "-level", "3", "--no-text", "-xsc", "404,500"],
+               "backups.txt", timeout=1800, cap=40, clean="urls",
+               note="level 3 = common backup extensions, --no-text trims the banner"),
 
     # ---- round 10: infrastructure
     "naabu": _t("naabu", 11, "alive", ["naabu", "-list", "{input}", "-silent", "-top-ports",
@@ -227,6 +246,8 @@ def run(ctx, key: str, target: str | None = None) -> dict:
                 .replace("{out}", str(raw_out or ctx.path(out_name)))
                 .replace("{payload}", "FUZZ")
                 .replace("{wordlist}", str(getattr(ctx, "_wordlist", "") or ""))
+                .replace("{webwl}", str(_wl(ctx, "web") or ""))
+                .replace("{dnswl}", str(_wl(ctx, "dns") or ""))
                 .replace("{resolvers}", str(getattr(ctx, "_resolvers", "") or ""))
         )
 
@@ -242,6 +263,14 @@ def run(ctx, key: str, target: str | None = None) -> dict:
         in_file.unlink(missing_ok=True)
         if raw_out:
             raw_out.unlink(missing_ok=True)
+
+    if tool.clean == "urls" and ctx.path(out_name).exists():
+        hits = []
+        for line in read_lines(ctx.path(out_name), limit=200_000):
+            match = re.search(r"https?://[^\s'\"<>]+", line or "")
+            if match:
+                hits.append(match.group(0).rstrip(".,)"))
+        write_lines(ctx.path(out_name), sorted(set(hits)))
 
     merged = 0
     produced = [out_name]

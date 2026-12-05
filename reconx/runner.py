@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +26,13 @@ class RunCancelled(BaseException):
     Inherits ``BaseException`` on purpose: phase code that guards with
     ``except Exception`` must not swallow a stop request.
     """
+
+
+# Tools that stop at an interactive prompt for an API key (asnmap, some PD builds).
+NEEDS_KEY = re.compile(
+    r"Enter .*API Key|no credentials found|API key.*not found|Invalid API key"
+    r"|Could not read input from terminal",
+    re.I)
 
 
 @dataclass
@@ -56,6 +64,9 @@ class Result:
             return "timeout"
         if self.killed_rss:
             return "killed"
+        if self.stderr_tail and NEEDS_KEY.search(self.stderr_tail):
+            # e.g. asnmap: "Enter PDCP API Key" on a terminal it does not have
+            return "needs-key"
         if self.returncode == 0:
             return "empty" if not self.lines else "ok"
         # a fetch that 404s is not a failure of the run

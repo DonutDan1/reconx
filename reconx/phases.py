@@ -521,16 +521,17 @@ def phase3_infra(ctx: Ctx) -> dict:
     asns: set[str] = set()
 
     if registry.available("asnmap"):
-        ctx.run(["asnmap", "-d", dom, "-silent"], "asnmap_raw.txt", timeout=180)
+        res = ctx.run(["asnmap", "-d", dom, "-silent"], "asnmap_raw.txt", timeout=180)
         for line in read_lines(ctx.path("asnmap_raw.txt")):
             m = re.search(r"AS(\d{2,})", line, re.I)
             if m:
                 asns.add(f"AS{m.group(1)}")
         produced.append("asnmap_raw.txt"); used.append("asnmap")
-        if not asns and not ctx.dry_run and not os.environ.get("PDCP_API_KEY"):
-            ctx.note("asnmap needs PDCP_API_KEY (free, ProjectDiscovery) — "
-                     "add it under Settings → Provider API keys, then rerun phase 3")
-        elif not asns:
+        if getattr(res, "state", "") == "needs-key":
+            ctx.note("asnmap stopped at its API-key prompt — paste a ProjectDiscovery "
+                     "key in Settings → API keys (PDCP_API_KEY); reconx also writes it to "
+                     "~/.pdcp/credentials.yaml, then rerun phase 3")
+        elif not asns and not ctx.dry_run:
             ctx.note("asnmap returned no ASN for this domain (shared hosting or no record)")
     else:
         ctx.note("asnmap missing — infrastructure mapping limited to PTR/TLD pivots")
@@ -826,7 +827,10 @@ def phase7_urls(ctx: Ctx) -> dict:
 
     # waybackurls/hakrawler walk one host at a time with no concurrency, so they
     # only run when the CDX pass came back empty (or on a bounded slice).
-    archive_hosts = alive[:20]
+    # waybackurls/hakrawler build their own URL from the host, so feed them bare
+    # hostnames even though alive.txt now keeps the scheme and port.
+    archive_hosts = [normalise(u.split("//", 1)[-1].split("/")[0]) for u in alive[:20]]
+    archive_hosts = [h for h in archive_hosts if h]
     write_lines(ctx.path(".hosts_in.txt"), archive_hosts)
     hosts_in = ctx.path(".hosts_in.txt")
 
@@ -1095,6 +1099,16 @@ def phase8_js(ctx: Ctx) -> dict:
             "notes": list(ctx.notes)}
 
 
+def _clean_dir_urls(lines: list[str]) -> list[str]:
+    """Keep only absolute URLs, trimmed and deduped (feroxbuster pads with blank lines)."""
+    out = []
+    for line in lines:
+        url = (line or "").strip().strip("\r")
+        if url.startswith("http://") or url.startswith("https://"):
+            out.append(url)
+    return sorted(set(out))
+
+
 # ------------------------------------------------------------------ phase 9
 def phase9_dirs(ctx: Ctx) -> dict:
     prof = ctx.gov.profile
@@ -1117,17 +1131,33 @@ def phase9_dirs(ctx: Ctx) -> dict:
         # wrote feroxbuster's config banner + status-decorated lines into the
         # artifact, and phase 9 then counted 4,629 "directories" that were a
         # YAML dump.
-        res = ctx.run(["feroxbuster", "--stdin", "-w", str(wl), "-t", str(prof.ffuf_threads),
-                       "-d", "2", "-k", "--silent", "--no-state",
-                       "-x", "php,html,json,js,txt,bak,old,zip,tar,gz"],
-                      "dirs_ferox.txt", stdin_path=ctx.path(".fe_in.txt"), timeout=2400)
+        ctx.run(["feroxbuster", "--stdin", "-w", str(wl), "-t", str(prof.ffuf_threads),
+                 "-d", "2", "-k", "--silent", "--no-state",
+                 "-x", "php,html,json,js,txt,bak,old,zip,tar,gz"],
+                "dirs_ferox.txt", stdin_path=ctx.path(".fe_in.txt"), timeout=2400)
+        if not ctx.dry_run:
+            urls = _clean_dir_urls(read_lines(ctx.path("dirs_ferox.txt")))
+            write_lines(ctx.path("dirs_ferox.txt"), urls)
+            if urls:
+                produced.append("dirs_ferox.txt")
+                used.append(f"feroxbuster ({len(urls)} paths)")
+            elif registry.available("dirsearch"):
+                # feroxbuster can die on one bad target and still exit 0; dirsearch
+                # reads the same host list and writes a plain report we can parse.
+                ctx.note("feroxbuster found nothing — trying dirsearch on the same hosts")
+                ctx.run(["dirsearch", "-l", str(ctx.path(".fe_in.txt")),
+                         "--full-url", "-q", "-O", "plain", "-o", str(ctx.path(".ds_raw.txt"))],
+                        None, timeout=1800)
+                urls = sorted({m.group(0).rstrip(".,)")
+                               for m in (re.search(r"https?://[^\s'\"<>]+", line or "")
+                                         for line in read_lines(ctx.path(".ds_raw.txt")))
+                               if m})
+                write_lines(ctx.path("dirs_ferox.txt"), urls)
+                if urls:
+                    produced.append("dirs_ferox.txt")
+                    used.append(f"dirsearch ({len(urls)} paths)")
         ctx.path(".fe_in.txt").unlink(missing_ok=True)
-        if not ctx.dry_run and res.ok and ctx.path("dirs_ferox.txt").exists():
-            urls = [line.strip() for line in read_lines(ctx.path("dirs_ferox.txt"))
-                    if line.strip().startswith("http")]
-            write_lines(ctx.path("dirs_ferox.txt"), sorted(set(urls)))
-            produced.append("dirs_ferox.txt")
-            used.append(f"feroxbuster ({len(set(urls))} paths)")
+        ctx.path(".ds_raw.txt").unlink(missing_ok=True)
     elif registry.available("ffuf"):
         for host in targets:
             host_key = re.sub(r"[^A-Za-z0-9._-]+", "_", host)[-80:]
@@ -1141,12 +1171,21 @@ def phase9_dirs(ctx: Ctx) -> dict:
 
     backups_before = {p.name for p in ctx.artifacts.glob("backup_*.txt")}
     if registry.available("bfac"):
-        for host in targets[:3]:
-            # bfac 1.4 takes -level (one dash) and has no --no-colors; both
-            # mistakes made argparse exit 2 before it ever sent a request.
-            ctx.run(["bfac", "-u", host, "-level", "3",
-                     "--exclude-status-codes", "404,500"],
-                    f"backup_{re.sub(r'[^A-Za-z0-9.-]+', '_', host)[-60:]}.txt", timeout=900)
+        # bfac looks for backup variants *of a file*: pointed at a bare host it only
+        # ever printed its banner (progress line + ASCII art into the artifact).
+        # --no-text trims it to findings, and the input is the URLs phase 9 just found.
+        seed = _clean_dir_urls(read_lines(ctx.path("dirs_ferox.txt")))[:40] or targets[:3]
+        write_lines(ctx.path(".bfac_in.txt"), seed)
+        ctx.run(["bfac", "-L", str(ctx.path(".bfac_in.txt")), "-level", "3",
+                 "--no-text", "-xsc", "404,500"],
+                "backup_files.txt", timeout=900)
+        ctx.path(".bfac_in.txt").unlink(missing_ok=True)
+        if not ctx.dry_run:
+            hits = [line.strip() for line in read_lines(ctx.path("backup_files.txt"))
+                    if line.strip().startswith("http")]
+            write_lines(ctx.path("backup_files.txt"), sorted(set(hits)))
+            if hits:
+                ctx.note(f"bfac: {len(hits)} backup file(s) — verify each by hand")
         used.append("bfac")
         # only the files this run created — a glob would re-add stale results
         if not ctx.dry_run:

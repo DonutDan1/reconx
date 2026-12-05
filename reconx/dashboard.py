@@ -696,6 +696,10 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
 .note-title:focus{outline:none;border-bottom:1px solid var(--accent)}
 .note-meta{display:flex;align-items:center;gap:10px;font:10.5px var(--mono);color:var(--faint)}
 .note-tags{color:var(--blue)}
+.keyrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.keyrow .keyhint{flex:1 0 100%;font:10.5px/1.5 var(--mono);color:var(--faint);
+  margin:-2px 0 6px 4px}
+.keyrow .keyhint b{color:var(--accent);font-weight:600}
 .note-actions{display:flex;gap:5px;flex-wrap:wrap}
 .note-actions select{background:#0d1218;border:1px solid var(--line);color:var(--muted);
   border-radius:6px;font:11px var(--mono);padding:4px 6px}
@@ -1260,14 +1264,15 @@ function wfIsRunning(key){
 // stands right now. "running" wins over a stale stored state.
 const TOOL_STATE_LABEL={ok:'done',empty:'done (empty)',failed:'failed',timeout:'timeout',
   killed:'killed',skipped:'skipped',stopped:'stopped',nofetch:'not fetchable',
-  pending:'pending',missing:'not installed'};
+  'needs-key':'needs API key',pending:'pending',missing:'not installed'};
 function toolStatePill(t){
   const running=wfIsRunning(t.key);
   const raw=running?'running':(t.state||(t.installed?'pending':'missing'));
   const label=TOOL_STATE_LABEL[raw]||raw;
   const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
     'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip',
-    'running':'st-run','pending':'st-idle','not installed':'st-miss'}[label]||'st-idle';
+    'needs API key':'st-skip','running':'st-run','pending':'st-idle',
+    'not installed':'st-miss'}[label]||'st-idle';
   return '<span class="tstate '+cls+'">'+wfEsc(label)+'</span>';
 }
 
@@ -2360,14 +2365,17 @@ async function loadSettings(){
   }).join('');
   $('#rlSave').style.display=admin?'':'none';
   $('#rlMeta').textContent=admin?'':'admin only';
+  const keyHints=d.settings.key_hints||{};
   $('#keyRows').innerHTML=d.settings.key_names.map(name=>{
     const k=d.settings.keys[name]||{set:false,masked:''};
+    const hint=keyHints[name]||'';
     return `<div class="keyrow">
       <span class="nm">${name}</span>
       <input type="password" id="k_${name}" placeholder="${k.set?'stored — paste a new value to replace':'not set'}" ${admin?'':'disabled'}>
       <span class="state ${k.set?'good':''}">${k.set?('set '+k.masked):'unset'}</span>
       <span><button data-save="${name}" ${admin?'':'disabled'}>Save</button>
       <button data-clear="${name}" ${admin&&k.set?'':'disabled'} class="ghost">Clear</button></span>
+      ${hint?`<div class="keyhint">${name==='PDCP_API_KEY'?'<b>asnmap</b> · ':''}${hint}</div>`:''}
     </div>`;
   }).join('');
   document.querySelectorAll('[data-save]').forEach(b=>b.onclick=()=>saveKey(b.dataset.save));

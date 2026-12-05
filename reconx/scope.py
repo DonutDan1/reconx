@@ -121,11 +121,21 @@ class Scope:
         return value
 
     def filter_hosts(self, hosts: list[str]) -> tuple[list[str], int]:
-        """Return (in-scope, dropped_count) preserving order, deduped."""
+        """Return (in-scope, dropped_count) preserving order, deduped.
+
+        The scope check runs on the bare host, but the *original* line is kept when it
+        carries a scheme or a port. Collapsing ``https://api.example.com:8443`` to
+        ``api.example.com`` sent phase 9's scanners to port 80 and made every one of them
+        look broken ("Could not connect to any target provided").
+        """
         seen: set[str] = set()
         kept: list[str] = []
         dropped = 0
-        for host in hosts:
+        for raw in hosts:
+            host = (raw or "").strip()
+            if not host:
+                dropped += 1
+                continue
             try:
                 value = normalise(host)
             except ValueError:
@@ -135,7 +145,7 @@ class Scope:
                 continue
             seen.add(value)
             if self.allows(value):
-                kept.append(value)
+                kept.append(host)
             else:
                 dropped += 1
         return kept, dropped
