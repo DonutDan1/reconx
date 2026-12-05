@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote_plus, urlparse
 from . import __version__, engine, phases as phases_mod, report as report_mod, registry
 from . import explain as explain_mod
 from . import catalog as catalog_mod
+from . import shots as shots_mod
 from . import notes as notes_mod
 from . import plan as plan_mod
 from . import workflow as workflow_mod
@@ -236,6 +237,10 @@ class RunManager:
             return False, f"{tool.name} is not installed ({binary or 'no binary'})"
 
         self.cancel.clear()
+        # same rule as a phase run: the log panel shows this run, not the previous one
+        self.events.clear()
+        self._seq = 0
+        self.started_at = time.time()
         cfg = settings_mod.load()
         profile = cfg.preferred_profile()
         jobs = cfg.preferred_jobs()
@@ -309,6 +314,10 @@ class RunManager:
             return False, f"unknown tool kind {kind!r}"
 
         self.cancel.clear()
+        # same rule as a phase run: the log panel shows this run, not the previous one
+        self.events.clear()
+        self._seq = 0
+        self.started_at = time.time()
         cfg = settings_mod.load()
         profile = cfg.preferred_profile()
         jobs = cfg.preferred_jobs()
@@ -322,6 +331,10 @@ class RunManager:
 
         def _target() -> None:
             try:
+                self.emit({"kind": "run_start", "mode": "tool", "tool": key,
+                           "domain": eng.domain, "phases": [],
+                           "gov": {"profile": gov.profile.name},
+                           "label": f"single tool — {name}"})
                 self.emit({"kind": "tool_start", "tool": key, "name": name,
                            "tool_kind": kind, "eng": eng.name, "target": target or ""})
                 runner = Runner(gov, eng.logs, eng.artifacts, on_event=self.emit,
@@ -694,6 +707,44 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
 .wf-tool.live{border-color:#1c4a3a;box-shadow:0 0 0 1px #1c4a3a inset}
 .wf-tool.flat{min-height:0;gap:4px}
 
+/* ---------- metadata / screenshots ---------- */
+.shots-head{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.shots-head input[type=text],.shots-head input:not([type]){background:#0d1218;
+  border:1px solid var(--line);border-radius:7px;color:var(--text);font:12px var(--mono);
+  padding:6px 9px}
+.shots-split{display:grid;grid-template-columns:1fr 340px;gap:14px;align-items:start}
+.shots-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.shot{background:var(--surface);border:1px solid var(--line);border-radius:10px;
+  overflow:hidden;cursor:pointer;transition:.15s}
+.shot:hover{border-color:var(--accent);transform:translateY(-1px)}
+.shot.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.shot .thumb{height:132px;background:#0b0f14;display:flex;align-items:center;justify-content:center;
+  overflow:hidden}
+.shot .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.shot .thumb .none{font:10.5px var(--mono);color:var(--faint);text-align:center;padding:10px}
+.shot .meta{padding:8px 10px}
+.shot .u{font:600 11.5px var(--mono);color:var(--text);overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.shot .t2{font:10.5px var(--sans);color:var(--faint);overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;margin-top:2px;min-height:14px}
+.shot .ft{display:flex;gap:5px;align-items:center;margin-top:6px;flex-wrap:wrap}
+.chip-s{font:600 9.5px var(--mono);padding:2px 5px;border-radius:4px;border:1px solid var(--line);
+  color:var(--muted)}
+.chip-s.s2{color:#8ee7b8;border-color:#1c4a3a}
+.chip-s.s3{color:#7dd3fc;border-color:#1e3a5f}
+.chip-s.s4{color:#fde68a;border-color:#5c4718}
+.chip-s.s5{color:#fca5a5;border-color:#7f2a30}
+.shots-detail{position:sticky;top:calc(var(--hh,60px) + 12px);background:var(--surface);
+  border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.shots-detail img{width:100%;border-radius:8px;border:1px solid var(--line);margin-bottom:10px}
+.shots-detail dl{margin:0;display:grid;grid-template-columns:76px 1fr;gap:4px 10px;
+  font-size:11.5px}
+.shots-detail dt{color:var(--faint);font-family:var(--mono);font-size:10.5px}
+.shots-detail dd{margin:0;word-break:break-all}
+#shotsMore{grid-column:1/-1}
+@media (max-width:1100px){.shots-split{grid-template-columns:1fr}
+  .shots-detail{position:static}}
+
 /* ---------- notes ---------- */
 .notes-wrap{display:grid;grid-template-columns:272px 1fr;gap:16px;align-items:start}
 .notes-list{background:var(--surface);border:1px solid var(--line);border-radius:12px;
@@ -839,6 +890,7 @@ details.acc.card > *:not(summary){margin-top:10px}
     <button id="tab-capture" data-view="capture">Capture</button>
     <button id="tab-projects" data-view="projects">Projects</button>
     <button id="tab-home" data-view="home">Overview</button>
+    <button id="tab-shots" data-view="shots">Metadata</button>
     <button id="tab-notes" data-view="notes">Notes</button>
     <button id="tab-artifacts" data-view="artifacts">Artifacts</button>
     <button id="tab-tips" data-view="tips">Tips</button>
@@ -931,6 +983,27 @@ details.acc.card > *:not(summary){margin-top:10px}
   </section>
 
   <!-- ============ ARTIFACTS ============ -->
+  <section class="view" id="view-shots">
+    <div class="shots-head">
+      <div>
+        <h1 style="margin:0;font:600 17px var(--sans)">Metadata — gowitness captures</h1>
+        <p class="small" id="shotsSub" style="margin:4px 0 0;color:var(--faint)">loading…</p>
+      </div>
+      <div class="row" style="margin-left:auto;gap:8px">
+        <input id="shotsQ" placeholder="filter url, title, tech…" autocomplete="off" style="min-width:240px">
+        <label class="small" style="display:flex;align-items:center;gap:6px">
+          <input type="checkbox" id="shotsFailed"> only failed / missing</label>
+        <button id="shotsReload" class="ghost sm">Reload</button>
+      </div>
+    </div>
+    <div class="shots-split">
+      <div id="shotsGrid" class="shots-grid"></div>
+      <aside class="shots-detail" id="shotsDetail">
+        <div class="small" style="color:var(--faint)">Pick a capture to see its metadata.</div>
+      </aside>
+    </div>
+  </section>
+
   <section class="view" id="view-notes">
     <div class="notes-wrap">
       <aside class="notes-list">
@@ -1377,7 +1450,7 @@ function settingsAccordion(){
 
 function showView(v){
   state.view=v;
-  ['workflow','capture','notes','projects','home','artifacts','tips','explain','settings'].forEach(x=>{
+  ['workflow','capture','shots','notes','projects','home','artifacts','tips','explain','settings'].forEach(x=>{
     $('#view-'+x).classList.toggle('on',x===v);
     $('#tab-'+x).classList.toggle('on',x===v);
   });
@@ -1391,6 +1464,7 @@ function showView(v){
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
   if(v==='notes') notesLoad();
+  if(v==='shots'){ shotsInit(); shotsLoad(false); }
   history.replaceState(null,'','#'+(v==='home'?'overview':v));
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>showView(b.dataset.view));
@@ -1608,6 +1682,77 @@ function toolStatesRow(st,planned){
     return '<span class="tchip '+cls+'">'+esc(name)+' · '+esc(label)+'</span>';
   }).join('')+(names.length>10?'<span class="tchip st-idle">+'+(names.length-10)+' more</span>':'')
     +'</div>';
+}
+
+// ------------------------------------------------------------------ metadata (screenshots)
+const shotsState={rows:[],offset:0,limit:120,total:0,current:null};
+function shotImg(name,stamp){
+  const base=(BASE||'').replace(/\/$/,'');
+  return base+'/api/shot?eng='+encodeURIComponent(state.eng)+
+    '&name='+encodeURIComponent(name)+(stamp?'&v='+encodeURIComponent(stamp):'')+
+    (TOKEN?'&token='+encodeURIComponent(TOKEN):'');
+}
+function shotClass(s){ return s>=200&&s<300?'s2':s>=300&&s<400?'s3':s>=400&&s<500?'s4':s>=500?'s5':''; }
+async function shotsLoad(more){
+  if(!state.eng){document.getElementById('shotsGrid').innerHTML='<div class="small">no engagement selected</div>';return;}
+  if(!more){ shotsState.offset=0; shotsState.rows=[]; }
+  const q=encodeURIComponent(document.getElementById('shotsQ').value||'');
+  const failed=document.getElementById('shotsFailed').checked?'&failed=1':'';
+  const d=await api(`/api/shots?eng=${encodeURIComponent(state.eng)}&q=${q}&limit=${shotsState.limit}&offset=${shotsState.offset}${failed}`);
+  if(!d||!d.ok){document.getElementById('shotsGrid').innerHTML='<div class="small">screenshots unavailable</div>';return;}
+  shotsState.total=d.total; shotsState.rows=shotsState.rows.concat(d.shots||[]);
+  shotsState.offset=shotsState.rows.length;
+  document.getElementById('shotsSub').textContent=
+    `${d.total} of ${d.all} captures · ${d.captured} with an image · ${d.failed} failed`+
+    (d.db?'':' · no gowitness DB yet');
+  shotsRender();
+}
+function shotsRender(){
+  const grid=document.getElementById('shotsGrid');
+  const rows=shotsState.rows;
+  if(!rows.length){grid.innerHTML='<div class="small" style="color:var(--faint)">No captures yet — run phase 5 with gowitness.</div>';return;}
+  grid.innerHTML=rows.map((s,i)=>`
+    <div class="shot${shotsState.current===s.name?' on':''}" data-shot="${i}">
+      <div class="thumb">${s.image
+        ? `<img loading="lazy" src="${shotImg(s.name, s.probed_at||s.bytes)}" alt="">`
+        : `<div class="none">no image<br>${esc(s.failed_reason||'capture failed')}</div>`}</div>
+      <div class="meta">
+        <div class="u" title="${esc(s.url)}">${esc(s.url.replace(/^https?:\/\//,''))}</div>
+        <div class="t2">${esc(s.title||'')}</div>
+        <div class="ft">
+          ${s.status!=null?`<span class="chip-s ${shotClass(s.status)}">${s.status}</span>`:''}
+          ${s.tech.slice(0,2).map(t=>`<span class="chip-s">${esc(t)}</span>`).join('')}
+        </div>
+      </div>
+    </div>`).join('')
+    + (shotsState.rows.length<shotsState.total
+        ? '<button id="shotsMore" class="ghost">Load '+Math.min(shotsState.limit,shotsState.total-shotsState.rows.length)+' more</button>':'');
+  grid.querySelectorAll('[data-shot]').forEach(el=>el.onclick=()=>shotOpen(rows[+el.dataset.shot]));
+  const more=document.getElementById('shotsMore');
+  if(more) more.onclick=()=>shotsLoad(true);
+}
+function shotOpen(s){
+  shotsState.current=s.name;
+  shotsRender();
+  const bits=[
+    ['url',s.final_url||s.url],['status',s.status!=null?String(s.status):'—'],
+    ['title',s.title||'—'],['protocol',s.protocol||'—'],
+    ['size',s.bytes?(s.bytes<1024?s.bytes+' B':Math.round(s.bytes/1024)+' KB'):'—'],
+    ['tech',(s.tech||[]).join(', ')||'—'],['probed',s.probed_at||'—'],
+    ['file',s.name],['note',s.failed?(s.failed_reason||'capture failed'):''],
+  ].filter(([,v])=>v);
+  document.getElementById('shotsDetail').innerHTML=
+    (s.image?`<img src="${shotImg(s.name, s.probed_at||s.bytes)}" alt="">`:'<div class="small" style="color:var(--danger)">no image captured</div>')
+    +'<dl>'+bits.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')+'</dl>';
+}
+function shotsInit(){
+  const q=document.getElementById('shotsQ');
+  if(!q||q.dataset.init) return;
+  q.dataset.init='1';
+  let timer=null;
+  q.addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>shotsLoad(false),250);});
+  document.getElementById('shotsFailed').addEventListener('change',()=>shotsLoad(false));
+  document.getElementById('shotsReload').onclick=()=>shotsLoad(false);
 }
 
 // ------------------------------------------------------------------ notes
@@ -1933,13 +2078,40 @@ function _logLine(e){
       else { d.className='ln stop'; d.innerHTML=`<b>${ts}</b>  ■ ${html}`; $('#log').appendChild(d); }
       return;
     }
+    case 'tool_start': {
+      const label=e.name||e.tool||'tool';
+      d.className='ln run';
+      d.innerHTML=`<b>${ts}</b>  <span class="tag">running</span> ${esc(label)} …`;
+      liveRows.set(label, d);
+      $('#log').appendChild(d);
+      return;
+    }
+    case 'tool_done': {
+      const label=e.name||e.tool||'tool';
+      const bits=[`${e.count||0} results`];
+      if((e.notes||[]).length) bits.push(esc(String(e.notes[0]).slice(0,120)));
+      const row=liveRows.get(label);
+      const html=`<b>${ts}</b>  ✔ <span class="tag">done</span> ${esc(label)} — ${bits.join(' · ')}`;
+      if(row){ row.className='ln ok'; row.innerHTML=html; liveRows.delete(label); }
+      else { d.className='ln ok'; d.innerHTML=html; $('#log').appendChild(d); }
+      return;
+    }
     case 'phase_start': t=`Phase ${e.phase} — ${e.name}`; break;
     case 'phase_done': t=`${e.status==='done'?'✔':e.status==='skipped'?'⤼':'✖'} phase ${e.phase} ${e.status}`
       +`${e.count!=null?` · ${e.count} results`:''}${e.elapsed_s?` · ${e.elapsed_s}s`:''}`; break;
     case 'note': t=`· ${e.message}`; break;
     case 'warn': t=`! ${e.label||''} ${String(e.stderr||e.reason||'').slice(0,220)}`; break;
     case 'skip': t=`– ${e.label||'tool'} skipped: ${e.reason}`; break;
-    case 'run_start': t=`Run started — ${e.domain} · phases ${e.phases.join(', ')} · ${e.gov.profile}`; break;
+    case 'run_start': {
+      if(e.mode==='tool'){
+        d.className='ln run';
+        d.innerHTML=`<b>${ts}</b>  <span class="tag">single tool</span> ${esc(e.label||e.tool||'')} on ${esc(e.domain||'')}`;
+        $('#log').appendChild(d);
+        return;
+      }
+      t=`Run started — ${e.domain} · phases ${(e.phases||[]).join(', ')} · ${(e.gov||{}).profile||''}`;
+      break;
+    }
     case 'run_done': {
       const tools=e.tools||{};
       const parts=['ok','failed','timeout','stopped','skipped','empty']
@@ -2818,7 +2990,7 @@ async function refresh(first){
     if(empty) empty.remove();          // history arrived: drop the placeholder
   }
 }
-const VIEWS=['workflow','capture','notes','home','projects','artifacts','tips','explain','settings'];
+const VIEWS=['workflow','capture','shots','notes','home','projects','artifacts','tips','explain','settings'];
 // the tab reads "Overview" but the view id is `home`; accept both in a URL
 const VIEW_ALIASES={overview:'home',phases:'home',settings:'settings'};
 function normaliseView(v){
@@ -3366,6 +3538,49 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/plan":
             return self._json({"ok": True, **plan_mod.summary(),
                                "plan": plan_mod.load()})
+        if path == "/api/shots":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "shots": [], "total": 0,
+                                   "message": "no engagement"}, 404)
+            data = shots_mod.summary(eng)
+            needle = (qs.get("q", [""])[0] or "").lower()
+            only_failed = qs.get("failed", [""])[0] in ("1", "true")
+            rows = data["shots"]
+            if needle:
+                rows = [r for r in rows if needle in (r["url"] + " " + r["title"] + " "
+                                                      + " ".join(r["tech"])).lower()]
+            if only_failed:
+                rows = [r for r in rows if r["failed"] or not r["image"]]
+            try:
+                limit = max(1, min(500, int(qs.get("limit", ["120"])[0])))
+                offset = max(0, int(qs.get("offset", ["0"])[0]))
+            except ValueError:
+                limit, offset = 120, 0
+            return self._json({"ok": True, "shots": rows[offset:offset + limit],
+                               "total": len(rows), "all": data["total"],
+                               "captured": data["captured"], "failed": data["failed"],
+                               "directory": data["directory"], "db": data["db"],
+                               "offset": offset, "limit": limit})
+        if path == "/api/shot":
+            eng = _selected_eng(self.base, qs.get("eng", [None])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            image = shots_mod.shot_path(eng, qs.get("name", [""])[0])
+            if image is None:
+                return self._json({"ok": False, "message": "no such screenshot"}, 404)
+            ctype = shots_mod.content_type(image)
+            body = image.read_bytes()
+            self.send_response(200)
+            self.send_header("content-type", ctype)
+            self.send_header("cache-control", "no-store, max-age=0")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+
         if path == "/api/notes":
             eng = _selected_eng(self.base, qs.get("eng", [None])[0],
                                 owner=user.get("owner") or user["username"])

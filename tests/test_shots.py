@@ -1,0 +1,193 @@
+"""Metadata view (gowitness captures) and the run-log guarantees."""
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from reconx import shots
+from reconx.state import Engagement
+
+
+def make_eng():
+    home = Path(tempfile.mkdtemp())
+    base = home / "engagements"
+    base.mkdir(parents=True)
+    eng = Engagement.create("example.com", base, "ex", owner="local")
+    eng.screenshots.mkdir(parents=True, exist_ok=True)
+    return eng
+
+
+def write_db(eng, rows):
+    db = sqlite3.connect(eng.root / "gowitness.sqlite")
+    db.execute("create table results (id integer primary key, url text, probed_at text,"
+               " final_url text, response_code int, response_reason text, protocol text,"
+               " content_length int, html text, title text, perception_hash text,"
+               " perception_hash_group_id int, screenshot text, filename text, is_pdf int,"
+               " failed int, failed_reason text)")
+    db.execute("create table technologies (id integer primary key, result_id int, value text)")
+    for i, row in enumerate(rows, start=1):
+        db.execute("insert into results (id,url,final_url,response_code,title,protocol,"
+                   "content_length,filename,failed,failed_reason,probed_at)"
+                   " values (?,?,?,?,?,?,?,?,?,?,?)",
+                   (i, row["url"], row.get("final_url", ""), row.get("status"),
+                    row.get("title", ""), row.get("protocol", "h2"), row.get("bytes", 10),
+                    row["filename"], row.get("failed", 0), row.get("reason", ""),
+                    row.get("probed", "2026-12-05 10:00:00+00:00")))
+        for tech in row.get("tech", []):
+            db.execute("insert into technologies (result_id, value) values (?,?)", (i, tech))
+    db.commit()
+    db.close()
+
+
+class TestShotListing(unittest.TestCase):
+    def test_db_rows_and_files_are_merged(self):
+        eng = make_eng()
+        (eng.screenshots / "https---a.example.com-443.jpeg").write_bytes(b"x" * 40)
+        write_db(eng, [
+            {"url": "https://a.example.com", "status": 200, "title": "Home",
+             "filename": "https---a.example.com-443.jpeg", "tech": ["nginx", "React"]},
+            {"url": "https://b.example.com", "status": 404,
+             "filename": "https---b.example.com-443.jpeg", "failed": 1, "reason": "timeout"},
+        ])
+        (eng.screenshots / "orphan.png").write_bytes(b"y")
+        data = shots.summary(eng)
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["captured"], 2)
+        self.assertEqual(data["failed"], 1)
+        by_url = {s["url"]: s for s in data["shots"]}
+        self.assertEqual(by_url["https://a.example.com"]["tech"], ["React", "nginx"])
+        self.assertTrue(by_url["https://a.example.com"]["image"])
+        self.assertFalse(by_url["https://b.example.com"]["image"])
+        orphan = next(s for s in data["shots"] if s["name"] == "orphan.png")
+        # a file with no URL encoding in its name keeps the name as its label
+        self.assertEqual(orphan["url"], "orphan")
+
+    def test_filename_fallback_builds_a_url(self):
+        eng = make_eng()
+        (eng.screenshots / "https---admin.example.com-8443.jpeg").write_bytes(b"z")
+        data = shots.summary(eng)
+        self.assertEqual(data["shots"][0]["url"], "https://admin.example.com:8443")
+
+    def test_no_db_and_no_files_is_empty_not_an_error(self):
+        eng = make_eng()
+        data = shots.summary(eng)
+        self.assertEqual((data["total"], data["db"]), (0, False))
+
+
+class TestShotPath(unittest.TestCase):
+    def test_resolves_inside_the_engagement(self):
+        eng = make_eng()
+        (eng.screenshots / "a.jpeg").write_bytes(b"x")
+        self.assertEqual(shots.shot_path(eng, "a.jpeg"), (eng.screenshots / "a.jpeg").resolve())
+
+    def test_refuses_traversal_and_other_types(self):
+        eng = make_eng()
+        for bad in ("../secret.jpeg", "/etc/passwd", "a.txt", "", ".hidden.jpeg"):
+            with self.subTest(name=bad):
+                self.assertIsNone(shots.shot_path(eng, bad))
+
+    def test_missing_file_is_none(self):
+        eng = make_eng()
+        self.assertIsNone(shots.shot_path(eng, "nope.jpeg"))
+
+
+class TestRunLog(unittest.TestCase):
+    def test_single_tool_run_clears_the_previous_log(self):
+        from unittest import mock
+
+        from reconx import dashboard
+
+        manager = dashboard.RunManager()
+        manager.emit({"kind": "done", "label": "old-tool"})
+        manager.start = manager.start  # keep the attribute for readability
+
+        eng = make_eng()
+        (eng.artifacts / "alive.txt").write_text("https://a.example.com\n")
+        with mock.patch.object(dashboard.toollib_mod, "run",
+                               return_value={"count": 0, "artifacts": [], "notes": []}):
+            ok, _ = manager.start_tool(eng, "recon", "httpx")
+            self.assertTrue(ok)
+            for _ in range(100):
+                if not manager.busy():
+                    break
+                import time
+                time.sleep(0.02)
+        labels = [e.get("label") for e in manager.events if e.get("kind") == "done"]
+        self.assertNotIn("old-tool", labels)
+
+    def test_tool_run_emits_a_mode_banner(self):
+        from unittest import mock
+
+        from reconx import dashboard
+
+        manager = dashboard.RunManager()
+        eng = make_eng()
+        (eng.artifacts / "alive.txt").write_text("https://a.example.com\n")
+        with mock.patch.object(dashboard.toollib_mod, "run",
+                               return_value={"count": 0, "artifacts": [], "notes": []}):
+            manager.start_tool(eng, "recon", "httpx")
+            import time
+            for _ in range(100):
+                if not manager.busy():
+                    break
+                time.sleep(0.02)
+        starts = [e for e in manager.events if e.get("kind") == "run_start"]
+        self.assertTrue(starts, "the log must say a single-tool run started")
+        self.assertEqual(starts[0].get("mode"), "tool")
+
+    def test_log_renders_tool_start_and_done(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("case 'tool_start'", page)
+        self.assertIn("case 'tool_done'", page)
+
+
+class TestToolFailureDoesNotAbort(unittest.TestCase):
+    """A broken or empty tool leaves the phase running: the next tool still gets its turn."""
+
+    def _ctx(self):
+        from reconx.governor import Governor
+        from reconx.phases import Ctx
+        from reconx.runner import Runner
+
+        eng = make_eng()
+        gov = Governor.auto("light", 2)
+        return eng, Ctx(eng=eng, runner=Runner(gov, eng.logs, eng.artifacts), gov=gov,
+                        deep=False, active=True, inject=False, opts={})
+
+    def test_a_failing_tool_returns_a_result_and_execution_continues(self):
+        eng, ctx = self._ctx()
+        first = ctx.run(["false"], "broken.txt", timeout=15)
+        self.assertEqual(first.state, "failed")
+        second = ctx.run(["sh", "-c", "echo still-here"], "after.txt", timeout=15)
+        self.assertEqual(second.state, "ok")
+        self.assertIn("still-here", (eng.artifacts / "after.txt").read_text())
+
+    def test_an_unknown_binary_is_a_skip_not_an_exception(self):
+        eng, ctx = self._ctx()
+        res = ctx.run(["definitely-not-a-binary"], "skip.txt", timeout=10)
+        self.assertEqual(res.state, "skipped")
+
+    def test_phase_reports_done_when_a_tool_fails(self):
+        from reconx import phases
+
+        eng, ctx = self._ctx()
+        original = phases.DISPATCH[12]
+
+        def phase_with_a_broken_tool(c):
+            c.run(["false"], "broken.txt", timeout=10)
+            c.run(["sh", "-c", "echo survived"], "after.txt", timeout=10)
+            return {"count": 1, "artifacts": ["after.txt"], "tools": ["sh"], "notes": []}
+
+        phases.DISPATCH[12] = phase_with_a_broken_tool
+        try:
+            result = phases.run_phase(ctx, 12)
+        finally:
+            phases.DISPATCH[12] = original
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(eng.phase_status(12), "done")
+
+
+if __name__ == "__main__":
+    unittest.main()

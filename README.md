@@ -564,6 +564,9 @@ Four views behind one header — **Overview**, **Artifacts**, **Tips**, **Explai
 - **Overview** — a stat strip (subdomains / live hosts / URLs / parameters / secrets /
   takeovers / scanner hits), the thirteen phase cards with status, result count and
   duration, and a human-readable run log that flags non-zero exits in red.
+- **Metadata** — every gowitness capture with its metadata: thumbnail, URL, status,
+  title, technology, probe time; filter, "only failed", and a detail panel. Thumbnails load
+  lazily, so a project with thousands of hosts still opens fast.
 - **Artifacts** — grouped by the phase that produced each file (with the workflow round
   chips on the group header), line counts, and the file's phase also shown next to its
   name in the preview; the most useful one opens
