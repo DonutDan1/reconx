@@ -50,6 +50,9 @@ DEFAULTS: dict = {
         "max_concurrent_runs": 1,
     },
     "keys": {name: "" for name in KEY_NAMES},
+    # kind -> absolute path of the list to use for that kind ("dns", "web", "params",
+    # "perms"). Empty means "use whatever resolves first", i.e. bundled or discovered.
+    "wordlists": {},
     "llm": {"provider": "", "model": "", "base_url": ""},
 }
 
@@ -188,6 +191,22 @@ class Settings:
         return current
 
     # --------------------------------------------------------------------- apply
+    # ------------------------------------------------------------- wordlists
+    def wordlist_overrides(self) -> dict:
+        raw = self.data.get("wordlists") or {}
+        return {str(k): str(v) for k, v in raw.items() if v}
+
+    def set_wordlist(self, kind: str, path: str | None) -> dict:
+        """Point one wordlist kind at a specific file, or clear it back to auto."""
+        overrides = self.wordlist_overrides()
+        if path:
+            overrides[kind] = path
+        else:
+            overrides.pop(kind, None)
+        self.data["wordlists"] = overrides
+        self.save()
+        return overrides
+
     def governor_overrides(self) -> dict:
         """Non-zero knobs to layer over the governor profile."""
         limits = self.ratelimit()

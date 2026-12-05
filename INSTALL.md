@@ -234,8 +234,13 @@ command.
 ```bash
 ./install.sh --check     # resolved path of every core binary
 reconx doctor            # phases, tools, wordlists, governor profile
+reconx selftest          # invoke every tool once: ok / broken / missing, with reasons
 reconx --version
 ```
+
+`reconx selftest` is the one that catches "installed but broken" — a Python traceback, a
+missing shared library or a `ModuleNotFoundError` in a wrapper. `doctor` only checks that
+the binary exists; `selftest` runs it.
 
 A healthy first run looks like:
 

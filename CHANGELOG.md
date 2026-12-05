@@ -3,6 +3,56 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.22.0]
+
+### Added
+- `reconx selftest`: runs every tool in the catalogue once with a version/help probe and
+  reports `ok` / `broken` / `failed` / `hung` / `missing`, with the reason — a Python
+  traceback, `ModuleNotFoundError`, a missing shared library or a crash counts as broken
+  even though `which` finds the binary. `doctor` answers "installed"; this answers "runs".
+  Flags: `--tool KEY`, `--jobs N`, `--json`, `--all`.
+
+### Fixed
+- Cargo-installed tools (`x8`, `smugglex`) were invisible to reconx because `~/.cargo/bin`
+  was missing from the PATH it rebuilds for the service and child processes.
+- Tools whose binary lives inside their repo (`GitTools`: `Finder/gitfinder.py`) are now
+  located relative to `RECONX_TOOLS/<key>/` instead of only via `PATH`.
+- `eyewitness` and `dnscan` wrappers pinned to `/usr/bin/python3` after their modules were
+  installed for the system interpreter (`netaddr`, `dnspython`).
+
+## [0.21.0]
+
+### Added
+- **Wordlists section in Settings**: one row per kind (dns, web, params, perms) with every
+  list found on the machine — bundled, system SecLists, clones — showing line counts, plus
+  a free-form path field for anything outside the search roots. The choice is host policy
+  (admin only) and is what every phase and tool uses.
+- `GET /api/wordlists` / `POST /api/wordlists` behind the usual CSRF and account checks;
+  `settings.Setting.set_wordlist()` persists the choice, `wordlists.clear_cache()` makes it
+  take effect immediately.
+- Bundled a wider SecLists subset: `raft-medium-directories.txt` (30k entries) joins the
+  existing DNS/web/params/permutation lists, so a fresh install with no system wordlists
+  still runs phases 2 and 9 with real coverage. `SOURCES.md` records the exact origin,
+  line count and use of every bundled file; `NOTICE` carries the MIT attribution.
+
+### Changed
+- A wordlist chosen in Settings wins over every search root; if that file later
+  disappears, discovery takes over instead of failing the phase.
+
+## [0.20.0]
+
+### Added
+- Overview explains failures per tool: each phase card now lists which tools did not
+  deliver and why — `not installed (no binary on PATH)`, `timed out after 300s`,
+  `killed — exceeded the memory cap`, or `exit code N — <last stderr line>` — plus a
+  "why" section with the phase's own notes (e.g. "subfinder missing — passive coverage
+  relies on crt.sh only"). Reasons are captured during the run and stored per phase.
+
+### Changed
+- Removed duplicated controls: Overview no longer carries a second project-creation form
+  ("New engagement… / Create" — the Projects tab owns that, it is now a "New project →"
+  link), and the Workflow header no longer repeats the Projects/Overview tabs.
+
 ## [0.19.1]
 
 ### Changed

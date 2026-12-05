@@ -426,6 +426,76 @@ class TestSettingsHTTP(unittest.TestCase):
         settings_mod.load().update_ratelimit({"login_attempts_per_5min": 8})
 
 
+
+class TestWordlistChoice(unittest.TestCase):
+    """A list picked in Settings must be the one phases actually use."""
+
+    def setUp(self):
+        from reconx import settings as settings_mod, wordlists
+
+        self.home = Path(tempfile.mkdtemp())
+        self.saved = os.environ.get("RECONX_HOME")
+        os.environ["RECONX_HOME"] = str(self.home)
+        settings_mod.reload()
+        wordlists.clear_cache()
+
+    def tearDown(self):
+        from reconx import settings as settings_mod, wordlists
+
+        settings_mod.load().data["wordlists"] = {}
+        settings_mod.load().save()
+        if self.saved is None:
+            os.environ.pop("RECONX_HOME", None)
+        else:
+            os.environ["RECONX_HOME"] = self.saved
+        settings_mod.reload()
+        wordlists.clear_cache()
+
+    def test_bundled_seclists_subset_ships_with_the_framework(self):
+        from reconx import wordlists
+
+        bundled = wordlists.BUNDLED
+        for name in ("subdomains-top5k.txt", "subdomains-top20k.txt", "common.txt",
+                     "raft-medium-directories.txt", "burp-parameter-names.txt"):
+            with self.subTest(name=name):
+                path = bundled / name
+                self.assertTrue(path.is_file(), f"{name} must ship with the package")
+                self.assertGreater(path.stat().st_size, 10_000)
+
+    def test_override_beats_discovery(self):
+        from reconx import settings as settings_mod, wordlists
+
+        target = wordlists.BUNDLED / "raft-medium-directories.txt"
+        settings_mod.load().set_wordlist("web", str(target))
+        wordlists.clear_cache()
+        self.assertEqual(wordlists.resolve("web"), target)
+
+    def test_clearing_the_override_returns_to_auto(self):
+        from reconx import settings as settings_mod, wordlists
+
+        settings_mod.load().set_wordlist("web", str(wordlists.BUNDLED / "common.txt"))
+        wordlists.clear_cache()
+        first = wordlists.resolve("web")
+        settings_mod.load().set_wordlist("web", None)
+        wordlists.clear_cache()
+        self.assertNotEqual(wordlists.resolve("web"), first)
+
+    def test_options_list_candidates_per_kind(self):
+        from reconx import wordlists
+
+        kinds = {row["kind"]: row for row in wordlists.options()}
+        self.assertEqual(set(kinds), {"dns", "web", "params", "perms"})
+        self.assertTrue(kinds["web"]["candidates"], "the picker needs something to show")
+
+    def test_a_missing_preferred_list_falls_back_instead_of_failing_the_phase(self):
+        """A stale override must not abort a phase — discovery takes over."""
+        from reconx import wordlists
+
+        resolved = wordlists.resolve("web", preferred="/nonexistent/list.txt")
+        self.assertIsNotNone(resolved, "a broken preference must fall back, not return None")
+        self.assertTrue(resolved.is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

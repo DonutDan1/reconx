@@ -126,7 +126,8 @@ source ~/.bashrc
 
 ```bash
 reconx --version
-reconx doctor
+reconx doctor        # what is installed and what each phase can do
+reconx selftest      # does each tool actually run? (ok / broken / missing)
 ```
 
 **Expect:** `reconx 0.17.2`, then a doctor screen listing phases, the governor profile

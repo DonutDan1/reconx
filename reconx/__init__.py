@@ -5,7 +5,7 @@ declared fallback, every child process niced and memory-capped, and a local
 dashboard for browsing results and launching phases.
 """
 
-__version__ = "0.19.1"
+__version__ = "0.22.0"
 __all__ = ["__version__"]
 
 
@@ -25,6 +25,7 @@ def _ensure_tool_path() -> None:
         Path.home() / "go" / "bin",
         Path(os.environ.get("RECONX_TOOLS", str(Path.home() / "tools"))) / "bin",
         Path.home() / ".local" / "bin",
+        Path.home() / ".cargo" / "bin",
         Path("/usr/local/go/bin"),
         Path("/opt/homebrew/bin"),
     ]

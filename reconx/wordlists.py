@@ -20,7 +20,7 @@ ALIASES: dict[str, list[str]] = {
     ],
     "web": [
         "common.txt", "raft-medium-directories.txt", "raft-large-directories.txt",
-        "directory-list-2.3-medium.txt",
+        "directory-list-2.3-medium.txt", "raft-small-directories.txt",
     ],
     "params": ["burp-parameter-names.txt", "parameters.txt"],
     "perms": ["permutations.txt"],
@@ -80,7 +80,21 @@ def search_roots() -> list[Path]:
 
 
 def resolve(kind: str, preferred: str | None = None) -> Path | None:
-    """Find a usable wordlist for ``kind`` (dns|web|params|perms)."""
+    """Find a usable wordlist for ``kind`` (dns|web|params|perms).
+
+    An explicit choice from Settings wins over everything: the user picked that file,
+    and silently substituting a different one would make their selection look broken.
+    """
+    if not preferred:
+        from . import settings as settings_mod
+
+        chosen = settings_mod.load().wordlist_overrides().get(kind)
+        if chosen:
+            path = Path(chosen).expanduser()
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+            # chosen file vanished: fall through to discovery rather than crash a phase
+
     key = f"{kind}:{preferred or ''}"
     if key in _cache:
         return _cache[key]
@@ -166,3 +180,51 @@ def seed_resolvers(timeout: int = 20) -> Path | None:
     except Exception:
         pass
     return None
+
+def clear_cache() -> None:
+    """Forget resolutions after the user changes a wordlist in Settings."""
+    _cache.clear()
+
+
+def candidates(kind: str) -> list[dict]:
+    """Every list on this machine that could serve ``kind``, for the Settings picker."""
+    from . import settings as settings_mod
+
+    seen: dict[str, dict] = {}
+    names = ALIASES.get(kind, [])
+    for name in names:
+        for root in search_roots():
+            for candidate in (root / name, root / SECLISTS.get(name, "__none__"),
+                              root / "Discovery" / "DNS" / name,
+                              root / "Discovery" / "Web-Content" / name):
+                try:
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        seen.setdefault(str(candidate), {
+                            "path": str(candidate),
+                            "name": candidate.name,
+                            "lines": _line_count(candidate),
+                            "bundled": BUNDLED in candidate.parents,
+                        })
+                except OSError:
+                    continue
+    chosen = settings_mod.load().wordlist_overrides().get(kind)
+    if chosen and chosen not in seen:
+        path = Path(chosen).expanduser()
+        if path.is_file():
+            seen[str(path)] = {"path": str(path), "name": path.name,
+                               "lines": _line_count(path), "bundled": False}
+    return sorted(seen.values(), key=lambda row: (-row["lines"], row["path"]))
+
+
+def options() -> list[dict]:
+    """What Settings shows: the resolved list per kind and what else is available."""
+    out = []
+    for kind in ALIASES:
+        resolved = resolve(kind)
+        out.append({
+            "kind": kind,
+            "resolved": str(resolved) if resolved else None,
+            "lines": _line_count(resolved) if resolved else 0,
+            "candidates": candidates(kind),
+        })
+    return out

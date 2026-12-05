@@ -39,6 +39,34 @@ class RunReport:
         }
 
 
+def tool_failures(done: dict, warns: dict) -> list[dict]:
+    """Turn a phase's tool events into "what failed and why", for the Overview.
+
+    ``done`` maps a tool label to its ``done`` event (state, rc, seconds); ``warns`` maps
+    the label to the stderr tail the runner captured. States that mean "ran fine, nothing
+    to say" (ok, empty) are not failures — reporting them would be noise.
+    """
+    out: list[dict] = []
+    for label, event in done.items():
+        state = event.get("state") or "done"
+        if state in ("ok", "empty"):
+            continue
+        reason = {
+            "skipped": "not installed (no binary on PATH)",
+            "timeout": f"timed out after {event.get('seconds', '?')}s",
+            "killed": "killed — exceeded the memory cap",
+            "stopped": "stopped by the operator",
+            "nofetch": "endpoint not fetchable over HTTP",
+        }.get(state)
+        if reason is None:
+            reason = f"exit code {event.get('rc')}"
+            tail = [line.strip() for line in (warns.get(label) or "").splitlines() if line.strip()]
+            if tail:
+                reason += " — " + tail[-1][:160]
+        out.append({"tool": label, "state": state, "reason": reason})
+    return out[:20]
+
+
 def resolve_phases(spec: str | None, active: bool, deep: bool) -> list[int]:
     """Translate a phase spec into an ordered list.
 
@@ -95,6 +123,12 @@ def run(
     eng.meta["active"] = bool(active)
     eng.save()
 
+    # What each tool did inside the phase currently running: "done" carries the state,
+    # "warn" carries the reason the runner already worked out (exit code, memory cap,
+    # stderr tail). Persisted per phase so the Overview can explain a failure instead of
+    # just showing a zero.
+    phase_tools: dict = {"done": {}, "warn": {}}
+
     def emit(event: dict) -> None:
         if on_event:
             on_event(event)
@@ -115,6 +149,27 @@ def run(
         tool_seconds += float(event.get("seconds") or 0)
 
     def emit(event: dict) -> None:
+        kind = event.get("kind")
+        if kind == "phase_start":
+            phase_tools["done"] = {}
+            phase_tools["warn"] = {}
+        elif kind == "done" and event.get("label"):
+            phase_tools["done"][str(event["label"])] = event
+        elif kind == "skip" and event.get("label"):
+            # the runner emits `skip` when the binary is not on PATH — that is exactly
+            # the "why did this phase deliver nothing" answer the Overview needs
+            phase_tools["done"][str(event["label"])] = {
+                "state": "skipped", "tool": event["label"],
+                "reason": (event.get("reason") or "")[:160],
+            }
+        elif kind == "warn" and event.get("label"):
+            phase_tools["warn"].setdefault(str(event["label"]), event.get("stderr") or "")
+        elif kind == "phase_done":
+            failures = tool_failures(phase_tools["done"], phase_tools["warn"])
+            if failures:
+                eng.set_phase(int(event["phase"]), event.get("status") or "done",
+                              tool_failures=failures)
+                event = {**event, "tool_failures": failures}
         _tally(event)
         on_event(event)
 

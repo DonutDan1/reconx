@@ -830,6 +830,40 @@ def cmd_serve(args) -> int:
                  token=token)
 
 
+def cmd_selftest(args) -> int:
+    from . import selftest as selftest_mod
+
+    keys = list(args.tool) if getattr(args, "tool", None) else None
+    rows = selftest_mod.run(keys, jobs=getattr(args, "jobs", 8) or 8)
+
+    if getattr(args, "json", False):
+        _out(json.dumps(rows, indent=2))
+        return 0 if all(r["state"] in ("ok", "missing", "inconclusive") for r in rows) else 1
+
+    order = {"broken": 0, "failed": 1, "hung": 2, "inconclusive": 3,
+             "ok": 4, "missing": 5, "unknown": 6}
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["state"]] = counts.get(row["state"], 0) + 1
+
+    for row in sorted(rows, key=lambda r: (order.get(r["state"], 9), r["tool"])):
+        if row["state"] == "missing" and not getattr(args, "all", False):
+            continue
+        mark = {"ok": "ok   ", "broken": "BROKEN", "failed": "FAILED", "hung": "HUNG ",
+                "inconclusive": "skip ", "missing": "absent", "unknown": "?????"}[row["state"]]
+        _out(f"  {mark} {row['tool']:<22} {row.get('reason', '')[:90]}")
+        if row["state"] == "broken" and row.get("path"):
+            _out(f"         {row['path']}")
+
+    _out("")
+    summary = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+    _out(f"tools: {len(rows)} — {summary}")
+    if counts.get("broken") or counts.get("failed"):
+        _out("fix the broken ones with: reconx install --tool <key> --yes")
+        return 1
+    return 0
+
+
 def cmd_wordlists(args) -> int:
     for entry in wordlists.report():
         state = entry["resolved"] or "NOT FOUND"
@@ -978,6 +1012,13 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--dry-run", action="store_true", help="print the plan only")
     u.add_argument("--yes", "-y", action="store_true")
     u.set_defaults(func=cmd_update)
+
+    sv = sub.add_parser("selftest", help="run every tool once to prove it works")
+    sv.add_argument("--tool", action="append", metavar="KEY", help="test one tool (repeatable)")
+    sv.add_argument("--jobs", type=int, default=8, help="probes in parallel (default 8)")
+    sv.add_argument("--json", action="store_true", help="machine-readable output")
+    sv.add_argument("--all", action="store_true", help="include tools that are not installed")
+    sv.set_defaults(func=cmd_selftest)
 
     i = sub.add_parser("install", help="install missing recon tools")
     i.add_argument("--missing", action="store_true", help="install everything that is missing")

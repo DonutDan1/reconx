@@ -30,6 +30,7 @@ from . import extension as extension_mod
 from . import attacktools as attacktools_mod
 from . import toollib as toollib_mod
 from . import tips as tips_mod
+from . import wordlists as wordlists_mod
 from . import settings as settings_mod
 from .auth import Auth, AuthError, parse_cookie
 from .scope import normalise
@@ -431,6 +432,15 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 .phase .rounds-note{font:500 10px/1 var(--mono);color:var(--faint)}
 .phase .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .phase .name{display:block;margin:7px 0 0;font:600 13.5px/1.35 var(--sans);color:var(--text)}
+.phase .fails{margin:9px 0 0;padding:8px 9px;background:#1a1214;border:1px solid #3a2024;border-radius:7px}
+.phase .fails-hd{font:500 10px/1 var(--mono);letter-spacing:.6px;text-transform:uppercase;color:#fca5a5;margin-bottom:6px}
+.phase .fail-row{display:flex;gap:8px;font:11px/1.5 var(--mono);color:var(--muted)}
+.phase .fail-row .t{color:var(--danger);flex:0 0 auto;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.phase .fail-row .r{color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.phase .fail-more{font:10.5px/1.4 var(--mono);color:var(--faint);margin-top:4px}
+.phases .notes-hd{font:500 10px/1 var(--mono);letter-spacing:.6px;text-transform:uppercase;color:var(--warn);margin-bottom:5px}
+.phases .note-row{font:11px/1.5 var(--mono);color:var(--muted);overflow:hidden;text-overflow:ellipsis;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .phase button.ghost{font-size:11px;padding:4px 8px}
 .phase{background:var(--surface2);border:1px solid var(--line);border-radius:var(--r);
   padding:12px 13px;display:flex;flex-direction:column;gap:6px;transition:.14s}
@@ -758,12 +768,8 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
           </select>
           <input type="text" id="scopeValue" placeholder="example.com" style="flex:1;min-width:220px">
           <button type="submit" class="primary">Add to scope</button>
-          <button type="button" id="newEngBtn" class="ghost">New engagement…</button>
-        </form>
-        <form class="row" id="engForm" style="display:none;margin-top:10px">
-          <input type="text" id="engDomain" placeholder="newtarget.tld (a wildcard engagement is created)" style="flex:1;min-width:240px">
-          <input type="text" id="engName" placeholder="optional label" style="max-width:200px">
-          <button type="submit" class="primary">Create</button>
+          <a href="#" class="small" style="color:var(--muted);align-self:center"
+             onclick="showView('projects');return false">New project →</a>
         </form>
         <div class="small" id="scopeHint" style="margin-top:10px">
           Scope gates every phase — out-of-scope hosts are dropped before another tool sees them.
@@ -881,6 +887,13 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
         <div id="keyList" style="margin-top:12px"></div>
       </div>
 
+      <div class="card" style="margin-bottom:16px" id="wordlistsCard">
+        <h2 style="margin:0 0 4px;font:600 14px var(--sans)">Wordlists</h2>
+        <p class="small" style="margin:0 0 12px;color:var(--faint)">A curated SecLists subset ships with
+        reconx; anything else it finds on this machine is listed too. Pick a list per kind — the
+        choice applies to every phase and every tool that asks for that kind. Admin only.</p>
+        <div id="wlRoot"><div class="small">loading…</div></div>
+      </div>
       <div class="card" style="margin-bottom:16px" id="extCard">
         <h2 style="margin:0 0 4px;font:600 14px var(--sans)">Browser extension</h2>
         <p class="small" style="margin:0 0 4px">Captures the pages and XHR endpoints <b>you</b>
@@ -1077,7 +1090,7 @@ function showView(v){
   if(v==='capture') loadCapture();
   if(v==='tips'&&!state.tipsLoaded) loadTips();
   if(v==='explain'){ loadLlmStatus(); loadAskThread(); }
-  if(v==='settings'){ loadSettings(); loadKeys(); loadExtension(); }
+  if(v==='settings'){ loadSettings(); loadKeys(); loadExtension(); loadWordlists(); }
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
   history.replaceState(null,'','#'+(v==='home'?'overview':v));
@@ -1174,9 +1187,7 @@ function renderWorkflow(d){
           +(state.running.kind?' ('+wfEsc(state.running.kind)+')':'')+'</span>':'')
     +'<div class="wf-btns">'
     +'<button class="install" onclick="installMissing(\'all\',[])" title="install every missing recon and attack tool">Install all missing</button>'
-    +'<button class="primary" onclick="runPhase(14)">Run all attack tools</button>'
-    +'<button onclick="showView(\'projects\')">Switch project</button>'
-    +'<button onclick="showView(\'home\')">Overview</button></div></div>';
+    +'<button class="primary" onclick="runPhase(14)">Run all attack tools</button></div></div>';
 
   rounds.forEach(r=>{
     const id='why-'+r.key;
@@ -1235,6 +1246,30 @@ function renderStats(){
 }
 
 /* ---------------- phases ---------------- */
+// Why a tool did not deliver, in the phase card: the run stores one line per tool with
+// the state the runner decided (not installed / timeout / killed / exit code + stderr).
+function failBlock(st){
+  const fails=(st&&st.tool_failures)||[];
+  // Phase notes explain the things that never produced a tool event at all
+  // ("subfinder missing — passive coverage relies on crt.sh only").
+  const notes=((st&&st.notes)||[]).filter(n=>n&&!/^phase failed/.test(n));
+  if(!fails.length&&!notes.length) return '';
+  const shown=fails.slice(0,4), nshown=notes.slice(0,2);
+  let h='<div class="fails">';
+  if(fails.length){
+    h+='<div class="fails-hd">'+fails.length+' tool'+(fails.length>1?'s':'')+' did not deliver</div>';
+    h+=shown.map(f=>'<div class="fail-row" title="'+esc(f.reason||'')+'">'
+        +'<span class="t">'+esc(f.tool)+'</span>'
+        +'<span class="r">'+esc(f.reason||f.state||'')+'</span></div>').join('');
+    if(fails.length>shown.length) h+='<div class="fail-more">+'+(fails.length-shown.length)+' more</div>';
+  }
+  if(nshown.length){
+    h+='<div class="notes-hd"'+(fails.length?' style="margin-top:7px"':'')+'>why</div>';
+    h+=nshown.map(n=>'<div class="note-row" title="'+esc(n)+'">'+esc(n)+'</div>').join('');
+  }
+  return h+'</div>';
+}
+
 function renderPhases(phases){
   $('#phases').innerHTML=phases.map(p=>{
     const st=state.statuses[String(p.id)]||{};
@@ -1254,6 +1289,7 @@ function renderPhases(phases){
         <span class="rno-chip">${esc(label)}</span>${extra}</div>
       <div class="name">${esc(title)}</div>
       <div class="desc">${esc(p.name)}${p.desc?' — '+esc(p.desc):''}</div>
+      ${failBlock(st)}
       <div class="foot">
         <button data-run="${p.id}" class="${gated?'warn':''}">${status==='done'?'Re-run':'Run'}</button>
         ${rounds.length?`<button class="ghost" data-round="${rounds[0].round}">Round ${rounds[0].round}</button>`:''}
@@ -1768,25 +1804,6 @@ $('#scopeForm').onsubmit=async e=>{
     loadScope(); refresh(false);
   }catch(ex){toast(String(ex.message||ex))}
 };
-$('#newEngBtn').onclick=()=>{
-  const f=$('#engForm');
-  f.style.display=f.style.display==='none'?'flex':'none';
-  if(f.style.display==='flex') $('#engDomain').focus();
-};
-$('#engForm').onsubmit=async e=>{
-  e.preventDefault();
-  const domain=$('#engDomain').value.trim();
-  if(!domain){toast('Enter a domain');return}
-  try{
-    const d=await api('/api/engagement',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({domain,name:$('#engName').value.trim()})});
-    if(!d.ok){toast(d.message||'failed');return}
-    toast('Engagement '+d.eng+' created ('+d.scope.join(', ')+')');
-    $('#engDomain').value='';$('#engName').value='';$('#engForm').style.display='none';
-    state.eng=d.eng; state.previewed=false; await refresh(true); loadScope();
-  }catch(ex){toast(String(ex.message||ex))}
-};
-
 /* ---------------- governor profile switcher ---------------- */
 async function loadProfileChoice(){
   try{
@@ -1930,6 +1947,61 @@ const RL_FIELDS=[
   ['max_concurrent_runs','Concurrent runs','int','','serial by design — one run at a time'],
 ];
 let settingsState=null;
+async function loadWordlists(){
+  const root=$('#wlRoot'); if(!root) return;
+  let d;
+  try{ d=await api('/api/wordlists'); }
+  catch(e){ root.innerHTML='<div class="small">'+esc(String(e.message||e))+'</div>'; return; }
+  const kinds=d.kinds||[];
+  if(!kinds.length){ root.innerHTML='<div class="small">no wordlist kinds configured</div>'; return; }
+  let h='<div class="wl">';
+  kinds.forEach(k=>{
+    const cur=k.resolved||'';
+    const base=cur?cur.split('/').pop():'none found';
+    const opts=(k.candidates||[]).map(c=>'<option value="'+esc(c.path)+'"'+(c.path===cur?' selected':'')+'>'
+      +esc(c.name)+' · '+c.lines.toLocaleString()+' lines'+(c.bundled?' · bundled':'')+'</option>').join('');
+    h+='<div class="wl-row"><div class="wl-kind">'+esc(k.kind)+'</div>'
+      +'<select data-wl="'+esc(k.kind)+'"><option value="">auto — '+esc(base)+'</option>'+opts+'</select>'
+      +'<div class="wl-res" title="'+esc(cur)+'">'+(cur?esc(cur):'<span style="color:var(--danger)">not found</span>')
+      +(cur&&k.lines?' · '+k.lines.toLocaleString()+' lines':'')+'</div></div>';
+  });
+  h+='</div>'
+    +'<div class="row" style="margin-top:12px"><button id="wlSave" class="primary">Save wordlists</button>'
+    +'<span class="small" id="wlHint" style="color:var(--faint)"></span></div>'
+    +'<div class="row" style="margin-top:8px">'
+    +'<select id="wlCustomKind">'+kinds.map(k=>'<option value="'+esc(k.kind)+'">'+esc(k.kind)+'</option>').join('')+'</select>'
+    +'<input type="text" id="wlCustomPath" placeholder="/path/to/your/list.txt" style="flex:1;min-width:260px">'
+    +'<button id="wlCustomBtn" class="ghost">Use this file</button></div>';
+  root.innerHTML=h;
+  const custom=$('#wlCustomBtn');
+  if(custom) custom.onclick=async()=>{
+    const path=($('#wlCustomPath').value||'').trim();
+    const hint=$('#wlHint');
+    if(!path){ hint.textContent='give a path first'; return; }
+    try{
+      await api('/api/wordlists',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({kind:$('#wlCustomKind').value,path:path})});
+      hint.textContent='saved';
+      loadWordlists();
+    }catch(e){ hint.textContent='failed: '+(e.message||e); }
+  };
+
+  const save=$('#wlSave');
+  if(save) save.onclick=async()=>{
+    const hint=$('#wlHint');
+    hint.textContent='saving…';
+    try{
+      const selects=[...root.querySelectorAll('select[data-wl]')];
+      for(const sel of selects){
+        await api('/api/wordlists',{method:'POST',headers:{'content-type':'application/json'},
+          body:JSON.stringify({kind:sel.dataset.wl,path:sel.value})});
+      }
+      hint.textContent='saved';
+      loadWordlists();
+    }catch(e){ hint.textContent='failed: '+(e.message||e); }
+  };
+}
+
 async function loadSettings(){
   const d=await api('/api/settings');
   settingsState=d; const rl=d.settings.ratelimit; const admin=d.admin;
@@ -2720,6 +2792,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"engagement": "", "rounds": [], "decisions": [],
                                    "attack": []}, 404)
             return self._json(workflow_mod.build(eng))
+        if path == "/api/wordlists":
+            return self._json({"ok": True, "kinds": wordlists_mod.options()})
+
         if path == "/api/install/plan":
             scope = (qs.get("scope", ["all"])[0] or "all").lower()
             rounds = _parse_rounds(qs.get("rounds", qs.get("round", [""]))[0])
@@ -2876,7 +2951,8 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/scope", "/api/scope/remove", "/api/settings", "/api/password",
                          "/api/keys", "/api/keys/revoke", "/api/stop",
                          "/api/projects/archive", "/api/ask", "/api/skill/install",
-                         "/api/ingest", "/api/attack/run", "/api/tool/run"}
+                         "/api/ingest", "/api/attack/run", "/api/tool/run", "/api/install",
+                         "/api/wordlists"}
         if path in write_actions and not self._csrf_ok(self._row):
             return self._json({"ok": False, "message": "missing or invalid CSRF token"}, 403)
 
@@ -2910,6 +2986,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.auth.audit(f"{kind}_tool_run", user["username"], self._client_ip())
             return self._json({"ok": ok, "message": message, "tool": key, "kind": kind,
                                "target": target or ""}, 200 if ok else 409)
+        if path == "/api/wordlists":
+            kind = str(body.get("kind") or "").strip()
+            if kind not in wordlists_mod.ALIASES:
+                return self._json({"ok": False, "message": f"unknown wordlist kind {kind!r}"}, 400)
+            path = str(body.get("path") or "").strip()
+            if path and not Path(path).expanduser().is_file():
+                return self._json({"ok": False, "message": "that file does not exist"}, 400)
+            if user.get("role") != "admin":
+                return self._json({"ok": False, "message": "admin only — wordlists are host policy"}, 403)
+            settings_mod.load().set_wordlist(kind, path or None)
+            wordlists_mod.clear_cache()
+            self.auth.audit("wordlists", user["username"], self._client_ip())
+            return self._json({"ok": True, "kinds": wordlists_mod.options()})
+
         if path == "/api/install":
             scope = str(body.get("scope") or "all").lower()
             rounds = body.get("rounds") or []

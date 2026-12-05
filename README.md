@@ -21,6 +21,7 @@ hard-coded paths and no Python dependencies beyond the standard library.
 ```
 reconx init -d example.com     # create an engagement (scope = example.com + *.example.com)
 reconx doctor                  # what's installed, what each phase can do, governor profile
+reconx selftest                # run every tool once and show what actually works
 reconx run                     # recon profile: passive + in-scope probing
 reconx serve --open            # dashboard on 127.0.0.1:8787
 reconx report                  # markdown report from the artifacts

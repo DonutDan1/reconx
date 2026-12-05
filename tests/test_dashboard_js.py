@@ -250,5 +250,49 @@ class TestOverviewMatchesWorkflow(unittest.TestCase):
         self.assertIn("VIEW_ALIASES", page, "#overview must be a shareable URL")
 
 
+
+class TestToolFailureReasons(unittest.TestCase):
+    """The Overview must explain a zero, not just report it."""
+
+    def _classify(self, done, warns=None):
+        from reconx import engine
+
+        return engine.tool_failures(done, warns or {})
+
+    def test_healthy_tools_are_not_failures(self):
+        rows = self._classify({"subfinder": {"state": "ok", "rc": 0},
+                               "crtsh": {"state": "empty", "rc": 0}})
+        self.assertEqual(rows, [])
+
+    def test_missing_binary_explains_itself(self):
+        rows = self._classify({"massdns": {"state": "skipped"}})
+        self.assertEqual(rows[0]["reason"], "not installed (no binary on PATH)")
+
+    def test_timeout_and_memory_cap_are_named(self):
+        rows = self._classify({"katana": {"state": "timeout", "seconds": 300},
+                               "gowitness": {"state": "killed"}})
+        self.assertIn("300", rows[0]["reason"])
+        self.assertIn("memory", rows[1]["reason"])
+
+    def test_exit_code_carries_the_last_stderr_line(self):
+        rows = self._classify({"whatweb": {"state": "failed", "rc": 1}},
+                              {"whatweb": "noise\n/path/whatweb:257:in `<main>'\n"})
+        self.assertTrue(rows[0]["reason"].startswith("exit code 1"))
+        self.assertIn("whatweb:257", rows[0]["reason"])
+
+    def test_failure_list_is_capped(self):
+        done = {f"tool{i}": {"state": "failed", "rc": 2} for i in range(40)}
+        self.assertEqual(len(self._classify(done)), 20)
+
+    def test_phase_state_carries_the_reasons(self):
+        from reconx import state
+
+        eng = state.Engagement.create("example.com", Path(tempfile.mkdtemp()) / "eng",
+                                      "ex", owner="local")
+        eng.set_phase(5, "done", tool_failures=[{"tool": "whatweb", "state": "failed",
+                                                 "reason": "exit code 1 — boom"}])
+        self.assertEqual(eng.meta["phases"]["5"]["tool_failures"][0]["tool"], "whatweb")
+
+
 if __name__ == "__main__":
     unittest.main()

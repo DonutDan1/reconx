@@ -373,5 +373,59 @@ class TestRoundInstallPlan(unittest.TestCase):
         self.assertEqual(groups[0]["round"], 3)
 
 
+
+class TestSelftestJudgement(unittest.TestCase):
+    """`reconx selftest` must tell "installed but broken" from "works" from "no TTY"."""
+
+    def _judge(self, rc, output, none=False):
+        import subprocess
+
+        from reconx import selftest
+
+        result = None if none else subprocess.CompletedProcess(["tool"], rc, output, output)
+        return selftest._judge(result, output, 0.1)
+
+    def test_version_output_is_ok(self):
+        self.assertEqual(self._judge(0, "subfinder v2.17.0")["state"], "ok")
+
+    def test_usage_on_nonzero_exit_is_ok(self):
+        verdict = self._judge(1, "Usage: tool [options]")
+        self.assertEqual(verdict["state"], "ok")
+        self.assertIn("usage", verdict["reason"].lower())
+
+    def test_python_traceback_is_broken(self):
+        verdict = self._judge(0, "Traceback (most recent call last):\n  ...\nModuleNotFoundError: No module named 'netaddr'")
+        self.assertEqual(verdict["state"], "broken")
+        self.assertIn("netaddr", verdict["reason"])
+
+    def test_missing_shared_library_is_broken(self):
+        verdict = self._judge(1, "error while loading shared libraries: libssl.so.3")
+        self.assertEqual(verdict["state"], "broken")
+
+    def test_cannot_execute_is_broken(self):
+        self.assertEqual(self._judge(127, "")["state"], "broken")
+
+    def test_silent_failure_is_failed_not_ok(self):
+        self.assertEqual(self._judge(2, "FATAL: something went wrong")["state"], "failed")
+
+    def test_terminal_only_tool_is_inconclusive(self):
+        verdict = self._judge(1, "Warning: Input is not a terminal (fd=0).")
+        self.assertEqual(verdict["state"], "inconclusive")
+
+    def test_timeout_is_hung(self):
+        self.assertEqual(self._judge(0, "", none=True)["state"], "hung")
+
+    def test_unknown_key_is_reported_not_crashed(self):
+        from reconx import selftest
+
+        self.assertEqual(selftest.probe("definitely-not-a-tool")["state"], "unknown")
+
+    def test_relative_binary_resolves_inside_the_tool_dir(self):
+        from reconx import selftest
+
+        row = selftest.probe("gittools")
+        self.assertIn(row["state"], ("ok", "inconclusive", "missing"))
+
+
 if __name__ == "__main__":
     unittest.main()

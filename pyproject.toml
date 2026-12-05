@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reconx"
-version = "0.19.1"
+version = "0.22.0"
 description = "Scope-guarded, resource-governed web recon framework (14 phases) with a local dashboard"
 requires-python = ">=3.11"
 dependencies = []
