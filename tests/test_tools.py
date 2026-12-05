@@ -427,5 +427,58 @@ class TestSelftestJudgement(unittest.TestCase):
         self.assertIn(row["state"], ("ok", "inconclusive", "missing"))
 
 
+
+class TestToolFallback(unittest.TestCase):
+    """A failing tool must not cost the phase its coverage: try the declared alternative."""
+
+    def _ctx(self):
+        import tempfile
+        from pathlib import Path
+
+        from reconx.governor import Governor
+        from reconx.phases import Ctx
+        from reconx.runner import Runner
+        from reconx.state import Engagement
+
+        home = Path(tempfile.mkdtemp())
+        base = home / "engagements"
+        base.mkdir(parents=True)
+        eng = Engagement.create("example.com", base, "ex", owner="local")
+        gov = Governor.auto("light", 2)
+        runner = Runner(gov, eng.logs, eng.artifacts)
+        return eng, Ctx(eng=eng, runner=runner, gov=gov, deep=False, active=False,
+                        inject=False, opts={})
+
+    def test_failing_tool_falls_back_and_merges_output(self):
+        eng, ctx = self._ctx()
+        ctx.run(["false"], "fallback.txt", timeout=15,
+                fallback=[{"argv": ["sh", "-c", "echo rescued"], "timeout": 15}])
+        text = (eng.artifacts / "fallback.txt").read_text()
+        self.assertIn("rescued", text)
+        self.assertTrue(any("trying fallback" in n for n in ctx.notes))
+
+    def test_successful_tool_does_not_trigger_the_fallback(self):
+        eng, ctx = self._ctx()
+        ctx.run(["sh", "-c", "echo primary"], "ok.txt", timeout=15,
+                fallback=[{"argv": ["sh", "-c", "echo fallback"], "timeout": 15}])
+        text = (eng.artifacts / "ok.txt").read_text()
+        self.assertIn("primary", text)
+        self.assertNotIn("fallback", text)
+
+    def test_all_fallbacks_failing_is_reported_not_hidden(self):
+        eng, ctx = self._ctx()
+        ctx.run(["false"], "none.txt", timeout=15,
+                fallback=[{"argv": ["false"], "timeout": 15}])
+        self.assertTrue(any("moving on" in n for n in ctx.notes))
+
+    def test_missing_binary_is_not_treated_as_failure(self):
+        """A tool that is absent is a skip, not a failure — fallbacks are for breakage."""
+        eng, ctx = self._ctx()
+        ctx.run(["definitely-not-a-binary"], "skip.txt", timeout=10,
+                fallback=[{"argv": ["sh", "-c", "echo should-not-run"], "timeout": 10}])
+        self.assertFalse((eng.artifacts / "skip.txt").exists()
+                         and "should-not-run" in (eng.artifacts / "skip.txt").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -432,6 +432,12 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 .phase .rounds-note{font:500 10px/1 var(--mono);color:var(--faint)}
 .phase .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .phase .name{display:block;margin:7px 0 0;font:600 13.5px/1.35 var(--sans);color:var(--text)}
+.phase .tstates{display:flex;flex-wrap:wrap;gap:5px;margin:8px 0 0}
+.phase .tchip{font:500 10px/1.5 var(--mono);padding:2px 6px;border-radius:5px;
+  border:1px solid var(--line);color:var(--faint);background:#0d1218;white-space:nowrap}
+.phase .tchip.st-done{color:#8ee7b8;border-color:#1c4a3a}
+.phase .tchip.st-fail{color:#fca5a5;border-color:#7f2a30;background:#2e1414}
+.phase .tchip.st-skip{color:#fde68a;border-color:#5c4718}
 .phase .fails{margin:9px 0 0;padding:8px 9px;background:#1a1214;border:1px solid #3a2024;border-radius:7px}
 .phase .fails-hd{font:500 10px/1 var(--mono);letter-spacing:.6px;text-transform:uppercase;color:#fca5a5;margin-bottom:6px}
 .phase .fail-row{display:flex;gap:8px;font:11px/1.5 var(--mono);color:var(--muted)}
@@ -658,6 +664,15 @@ input:focus,textarea:focus,select:focus{border-color:#3a4b5e;background:#0f151d}
 .wf-dot.off{background:var(--faint)}
 .wf-tool.live{border-color:#1c4a3a;box-shadow:0 0 0 1px #1c4a3a inset}
 .wf-tool.flat{min-height:0;gap:4px}
+.wf-tool .nm{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.tstate{font:600 9.5px/1 var(--mono);letter-spacing:.5px;text-transform:uppercase;
+  padding:3px 6px;border-radius:5px;border:1px solid var(--line2);color:var(--faint)}
+.tstate.st-done{color:#8ee7b8;border-color:#1c5a44;background:var(--accent-dim)}
+.tstate.st-fail{color:#fca5a5;border-color:#7f2a30;background:#2e1414}
+.tstate.st-skip{color:#fde68a;border-color:#6b521a;background:var(--warn-dim)}
+.tstate.st-run{color:#7dd3fc;border-color:#1e3a5f;background:#12212e;animation:pulse 1.2s infinite}
+.tstate.st-idle{color:var(--faint);border-color:var(--line);background:#0d1218}
+.tstate.st-miss{color:#8b9bb0;border-color:var(--line);background:transparent;border-style:dashed}
 .wf-live{font:500 10.5px/1 var(--mono);color:var(--accent);letter-spacing:.4px}
 .wf-tool .go{align-self:flex-start;font:500 11.5px var(--sans);padding:5px 9px;border-radius:6px}
 .wf-count{display:flex;align-items:baseline;gap:22px;flex-wrap:wrap;margin-top:14px;
@@ -1117,11 +1132,26 @@ function wfIsRunning(key){
   if(r.key) return r.key===key;
   return false;
 }
+// One vocabulary for tool state across both views: what the last run did, or where it
+// stands right now. "running" wins over a stale stored state.
+const TOOL_STATE_LABEL={ok:'done',empty:'done (empty)',failed:'failed',timeout:'timeout',
+  killed:'killed',skipped:'skipped',stopped:'stopped',nofetch:'not fetchable',
+  pending:'pending',missing:'not installed'};
+function toolStatePill(t){
+  const running=wfIsRunning(t.key);
+  const raw=running?'running':(t.state||(t.installed?'pending':'missing'));
+  const label=TOOL_STATE_LABEL[raw]||raw;
+  const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
+    'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip',
+    'running':'st-run','pending':'st-idle','not installed':'st-miss'}[label]||'st-idle';
+  return '<span class="tstate '+cls+'">'+wfEsc(label)+'</span>';
+}
+
 function wfToolCard(t){
   const bins=(t.bins||[]).join(' ')||'not installed';
   const running=wfIsRunning(t.key);
   return '<div class="wf-tool'+(t.installed?'':' miss')+(running?' live':'')+'">'
-    +'<div class="nm">'+wfEsc(t.key||t.name)+(running?' <span class="wf-live">running…</span>':'')+'</div>'
+    +'<div class="nm">'+wfEsc(t.key||t.name)+toolStatePill(t)+'</div>'
     +'<div class="ds">'+wfEsc(t.description||t.purpose||'')+'</div>'
     +'<div class="ft"><span class="wf-dot'+(t.installed?'':' off')+'"></span>'+wfEsc(bins)+'</div>'
     +(t.runnable
@@ -1134,7 +1164,7 @@ function wfAttackCard(t){
   const state_=t.installed?(t.runnable?'can run':'installed, run by hand'):'not installed';
   const busy = wfIsRunning(t.key);
   return '<div class="wf-tool'+(t.installed?'':' miss')+'">'
-    +'<div class="nm">'+wfEsc(t.name)+'</div>'
+    +'<div class="nm">'+wfEsc(t.name)+toolStatePill(t)+'</div>'
     +'<div class="ds">'+wfEsc(t.description)+'</div>'
     +'<div class="ft"><span class="wf-dot'+(t.installed?'':' off')+'"></span>'+wfEsc(state_)+'</div>'
     +(t.recipe?'<code class="small" style="font-size:10.5px;color:var(--faint)">'+wfEsc(t.recipe)+'</code>':'')
@@ -1270,6 +1300,22 @@ function failBlock(st){
   return h+'</div>';
 }
 
+// Compact per-tool state line for the Overview card: the same words the Workflow cards
+// use, so "done / skipped / failed" mean one thing in both views.
+function toolStatesRow(st){
+  const states=(st&&st.tool_states)||{};
+  const names=Object.keys(states);
+  if(!names.length) return '';
+  return '<div class="tstates">'+names.slice(0,8).map(name=>{
+    const raw=states[name];
+    const label=TOOL_STATE_LABEL[raw]||raw;
+    const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
+      'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip'}[label]||'st-idle';
+    return '<span class="tchip '+cls+'">'+esc(name)+' · '+esc(label)+'</span>';
+  }).join('')+(names.length>8?'<span class="tchip st-idle">+'+(names.length-8)+' more</span>':'')
+    +'</div>';
+}
+
 function renderPhases(phases){
   $('#phases').innerHTML=phases.map(p=>{
     const st=state.statuses[String(p.id)]||{};
@@ -1289,6 +1335,7 @@ function renderPhases(phases){
         <span class="rno-chip">${esc(label)}</span>${extra}</div>
       <div class="name">${esc(title)}</div>
       <div class="desc">${esc(p.name)}${p.desc?' — '+esc(p.desc):''}</div>
+      ${toolStatesRow(st)}
       ${failBlock(st)}
       <div class="foot">
         <button data-run="${p.id}" class="${gated?'warn':''}">${status==='done'?'Re-run':'Run'}</button>

@@ -229,10 +229,35 @@ class Ctx:
             write_lines(dst, [])
         return added
 
-    def run(self, argv: list[str], out: str | None, **kw):
+    def run(self, argv: list[str], out: str | None, *, fallback: list[dict] | None = None, **kw):
+        """Run a tool; on failure try the declared alternatives into the same artifact.
+
+        A tool that dies (bad flag for this build, upstream 502, timeout, memory cap) must
+        not cost the phase its coverage: each fallback is run with ``append=True`` so the
+        output merges additively, and the phase notes say which one rescued it. Fallbacks
+        are explicit per call site — never guessed.
+        """
         if self.runner.cancelled():
             raise RunCancelled()
-        return self.runner.run(argv, out, **kw)
+        result = self.runner.run(argv, out, **kw)
+        state = getattr(result, "state", "ok")
+        if not fallback or state in ("ok", "empty", "stopped", "skipped"):
+            return result
+        self.note(f"{os.path.basename(argv[0])} {state} (rc {getattr(result, 'returncode', '?')}) — trying fallback")
+        for alt in fallback:
+            if self.runner.cancelled():
+                raise RunCancelled()
+            alt_argv = list(alt["argv"])
+            alt_timeout = alt.get("timeout", kw.get("timeout"))
+            alt_res = self.runner.run(alt_argv, out, append=True, timeout=alt_timeout,
+                                      stdin_path=alt.get("stdin_path"))
+            alt_state = getattr(alt_res, "state", "ok")
+            if alt_state in ("ok", "empty"):
+                self.note(f"fallback {os.path.basename(alt_argv[0])} {alt_state} "
+                          f"({getattr(alt_res, 'lines', 0)} lines)")
+                return alt_res
+            self.note(f"fallback {os.path.basename(alt_argv[0])} {alt_state} — moving on")
+        return result
 
     @property
     def dry_run(self) -> bool:
@@ -348,7 +373,8 @@ def phase1_passive(ctx: Ctx) -> dict:
 
     if registry.available("subfinder"):
         ctx.run(["subfinder", "-d", dom, "-all", "-recursive", "-silent"],
-                "subs_subfinder.txt", timeout=420)
+                "subs_subfinder.txt", timeout=420,
+                fallback=[{"argv": ["assetfinder", "--subs-only", dom], "timeout": 180}])
         produced.append("subs_subfinder.txt"); used.append("subfinder")
     else:
         ctx.note("subfinder missing — passive coverage relies on crt.sh only")
@@ -810,7 +836,9 @@ def phase7_urls(ctx: Ctx) -> dict:
 
     if registry.available("gau") and not cdx_rows:
         ctx.run(["gau", "--threads", str(max(5, prof.httpx_threads)), "--subs", ctx.domain],
-                "urls_gau.txt", timeout=420)
+                "urls_gau.txt", timeout=420,
+                fallback=[{"argv": ["waybackurls"], "stdin_path": str(hosts_in),
+                           "timeout": 420}])
         produced.append("urls_gau.txt"); used.append("gau")
     if registry.available("gauplus"):
         ctx.run(["gauplus", "-t", str(prof.httpx_threads)],
@@ -822,7 +850,10 @@ def phase7_urls(ctx: Ctx) -> dict:
         ctx.run(["katana", "-list", str(ctx.path(".katana_in.txt")),
                  "-d", str(prof.katana_depth), "-c", str(prof.katana_concurrency),
                  "-jc", "-silent", "-fs", "rdn", "-timeout", "10"],
-                "urls_katana.txt", timeout=1800)
+                "urls_katana.txt", timeout=1800,
+                fallback=[{"argv": ["gospider", "-S", str(ctx.path(".katana_in.txt")),
+                                    "-d", str(prof.katana_depth), "-q", "--no-redirect"],
+                           "timeout": 1800}])
         ctx.path(".katana_in.txt").unlink(missing_ok=True)
         produced.append("urls_katana.txt"); used.append("katana")
     if registry.available("gospider") and ctx.deep:

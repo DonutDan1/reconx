@@ -221,7 +221,8 @@ def _count(path: Path) -> int:
 ALIASES = {"nuclei-dast": "nuclei"}   # nuclei -dast is a mode, not a binary
 
 
-def _tool_rows(keys: tuple[str, ...], phase: int | None = None) -> list[dict]:
+def _tool_rows(keys: tuple[str, ...], phase: int | None = None,
+               states: dict | None = None, ran: bool = False) -> list[dict]:
     """Availability for a round's tools, plus whether it can run on its own.
 
     ``runnable`` is true only when a single-tool recipe exists in ``toollib`` — that is
@@ -243,9 +244,23 @@ def _tool_rows(keys: tuple[str, ...], phase: int | None = None) -> list[dict]:
             "runnable": bool(single and tool.available),
             "kind": "recon",
             "phase": phase,
+            # what the last run of this phase did with this tool: ok / empty / failed /
+            # timeout / killed / skipped, or "pending" when the phase has not run yet
+            "state": _tool_state(key, tool, states or {}, ran),
             "target_artifact": single.target if single else "",
         })
     return rows
+
+
+def _tool_state(key: str, tool, states: dict, ran: bool) -> str:
+    """Resolve one tool's state from a phase's stored per-tool map."""
+    if not ran:
+        return "pending"
+    for name in (key, *tool.bins):
+        if name in states:
+            return states[name]
+    # the phase ran but never invoked this tool: it has no state of its own
+    return "pending"
 
 
 def build(eng) -> dict:
@@ -255,6 +270,7 @@ def build(eng) -> dict:
     engagement metadata are read, so this is safe to call on a dashboard refresh.
     """
     artifacts = Path(eng.artifacts)
+    phase_meta = eng.meta.get("phases", {}) if getattr(eng, "meta", None) else {}
     rounds = []
     for spec in ROUNDS:
         phase_no = spec["phase"]
@@ -270,12 +286,18 @@ def build(eng) -> dict:
             "phase": phase_no,
             "phase_name": meta["name"],
             "active": bool(meta["active"]),
-            "tools": _tool_rows(spec["tools"], phase_no),
+            "tools": _tool_rows(spec["tools"], phase_no,
+                                (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
+                                ran=(phase_meta.get(str(phase_no)) or {}).get("status")
+                                    in ("done", "failed", "skipped")),
             "counter": {"label": label, "value": _count(artifacts / filename), "artifact": filename},
             "done": _count(artifacts / filename) > 0,
             # how many of this round's tools are missing but installable — drives the
             # per-round "Install missing (n)" button
-            "missing": sum(1 for row in _tool_rows(spec["tools"], phase_no)
+            "missing": sum(1 for row in _tool_rows(spec["tools"], phase_no,
+                                                   (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
+                                                   ran=(phase_meta.get(str(phase_no)) or {}).get("status")
+                                                       in ("done", "failed", "skipped"))
                            if not row["installed"] and registry.installable(row["key"])),
         })
 
@@ -291,7 +313,10 @@ def build(eng) -> dict:
     for key, title in attacktools.SECTIONS:
         tools = []
         for tool in attacktools.tools_for(key):
-            rows = _tool_rows((tool.key,), 14)
+            rows = _tool_rows((tool.key,), 14,
+                              (phase_meta.get("14") or {}).get("tool_states"),
+                              ran=(phase_meta.get("14") or {}).get("status")
+                                  in ("done", "failed", "skipped"))
             installed = bool(rows and rows[0]["installed"])
             tools.append({
                 "key": tool.key,
@@ -301,6 +326,7 @@ def build(eng) -> dict:
                 "installed": installed,
                 "runnable": bool(tool.runnable and installed),
                 "kind": "attack",
+                "state": rows[0]["state"] if rows else "pending",
                 "recipe": " ".join(tool.recipe) if tool.recipe else "",
             })
         attack.append({"key": key, "title": title, "tools": tools})

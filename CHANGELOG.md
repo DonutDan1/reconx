@@ -3,6 +3,24 @@
 All notable changes to reconx. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [0.23.0]
+
+### Added
+- **Automatic fallback when a tool fails.** `Ctx.run(..., fallback=[…])` retries the same
+  job with an alternative command, merged additively into the same artifact, and records
+  which one rescued the phase in its notes:
+  - `subfinder` fails → `assetfinder --subs-only <domain>` (phase 1)
+  - `katana` fails → `gospider -S <list> -d <depth> -q --no-redirect` (phase 7)
+  - `gau` fails → `waybackurls` on the same host list (phase 7)
+
+  Only real breakage triggers it: a missing binary stays a `skip`, and a tool that ran
+  cleanly is never replaced.
+- Per-tool state in both views: every Workflow card and every Overview phase shows
+  `done` / `done (empty)` / `failed` / `timeout` / `killed` / `skipped` / `running` /
+  `pending` / `not installed`, taken from the last run of that phase (stored per phase as
+  `tool_states`). Overview also lists the tools inline, so a zero explains itself without
+  opening the log.
+
 ## [0.22.2]
 
 ### Changed

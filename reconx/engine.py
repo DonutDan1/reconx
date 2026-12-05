@@ -166,10 +166,13 @@ def run(
             phase_tools["warn"].setdefault(str(event["label"]), event.get("stderr") or "")
         elif kind == "phase_done":
             failures = tool_failures(phase_tools["done"], phase_tools["warn"])
-            if failures:
+            states = {label: (info.get("state") or "done")
+                      for label, info in phase_tools["done"].items()}
+            if failures or states:
                 eng.set_phase(int(event["phase"]), event.get("status") or "done",
-                              tool_failures=failures)
-                event = {**event, "tool_failures": failures}
+                              tool_failures=failures,
+                              tool_states=states)
+                event = {**event, "tool_failures": failures, "tool_states": states}
         _tally(event)
         on_event(event)
 
