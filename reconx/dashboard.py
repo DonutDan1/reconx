@@ -1535,6 +1535,7 @@ function wfIsRunning(key){
 // stands right now. "running" wins over a stale stored state.
 const TOOL_STATE_LABEL={ok:'done',empty:'done (empty)',failed:'failed',timeout:'timeout',
   killed:'killed',skipped:'skipped',stopped:'stopped',nofetch:'not fetchable',
+  window:'time box reached',capped:'output cap',
   'needs-key':'needs API key',pending:'pending',missing:'not installed'};
 function toolStatePill(t){
   const running=wfIsRunning(t.key);
@@ -1543,6 +1544,9 @@ function toolStatePill(t){
   const label=TOOL_STATE_LABEL[raw]||raw;
   const cls={'done':'st-done','done (empty)':'st-done','failed':'st-fail','timeout':'st-fail',
     'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip',
+    // a time box or an output cap is not a failure: the tool stopped on purpose and the
+    // phase kept what it produced
+    'time box reached':'st-done','output cap':'st-done',
     'needs API key':'st-skip','running':'st-run','pending':'st-idle',
     'not installed':'st-miss'}[label]||'st-idle';
   return '<span class="tstate '+cls+'">'+wfEsc(label)+'</span>';

@@ -468,12 +468,25 @@ def cmd_bot(args) -> int:
     if getattr(args, "guild", None):
         config["guild_id"] = str(args.guild)
 
+    if getattr(args, "print_unit", False):
+        print(bot_mod.service_unit())
+        return 0
+
+    if getattr(args, "install_unit", False):
+        return bot_mod.install_unit()
+
+    if getattr(args, "probe", None) is not None:
+        return bot_mod.probe(config, seconds=max(5, int(args.probe)))
+
+    if getattr(args, "check", False):
+        return bot_mod.check(config)
+
     if getattr(args, "dry_run", None):
         numbers = sorted({int(n) for n in str(args.phases).replace(" ", "").split(",") if n})
         return bot_mod.dry_run(config, args.dry_run, phases=numbers)
 
-    bot = bot_mod.Bot(config)
-    print(f"reconx bot — {botcfg.describe(config)}")
+    bot = bot_mod.Bot(config, debug=bool(getattr(args, "debug", False)))
+    print(f"reconx bot {__version__} — {botcfg.describe(config)}")
     print("commands: /hunt /status /stop /phases /artifacts /scope")
     try:
         bot.serve()
@@ -1084,6 +1097,16 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--config", default=None, help="path to bot.json (default ~/.config/reconx/bot.json)")
     bt.add_argument("--channel", default=None, help="override the channel id to post into")
     bt.add_argument("--guild", default=None, help="guild id (registers commands there, not globally)")
+    bt.add_argument("--print-unit", action="store_true",
+                    help="print the systemd unit for this installation")
+    bt.add_argument("--install-unit", action="store_true",
+                    help="write /etc/systemd/system/reconx-bot.service, enable and start it (root)")
+    bt.add_argument("--debug", action="store_true",
+                    help="log every gateway dispatch (proves whether interactions arrive)")
+    bt.add_argument("--probe", nargs="?", const=20, type=int, metavar="SECONDS",
+                    default=None, help="attach to the gateway and report what arrives")
+    bt.add_argument("--check", action="store_true",
+                    help="test the token, channel, posting permission and commands, then exit")
     bt.add_argument("--dry-run", metavar="TARGET", default=None,
                     help="run one phase locally and print the embeds instead of posting")
     bt.add_argument("--phases", default="1,3,5,7", help="phases for --dry-run (default 1,3,5,7)")

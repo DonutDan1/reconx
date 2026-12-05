@@ -714,6 +714,23 @@ phases. Every phase lists its tools with a checkbox and an order number:
 The plan is one host-wide settings section (`plan` in `settings.json`), so a CLI run obeys
 the same choices the dashboard shows. Editing it requires admin.
 
+### Timeouts: what bounds a run
+
+A phase has one time budget (`light` 15 min, `normal` 30 min, `aggressive` 45 min). Tools
+are clamped to what is left of it, and a tool that cannot finish is reported as *not
+attempted* rather than started and killed. Within that:
+
+- **batched** — nuclei and `puredns resolve` run over their inputs in batches and append,
+  so a batch that hits its limit costs one batch, not the whole phase (`Ctx.run_chunked`)
+- **self-limiting** — feroxbuster gets its own `--time-limit` and `--rate-limit`, katana
+  `-rl` and a response-size cap, arjun a sample sized from the clock
+- **output cap** — 256 MB per tool (`RECONX_MAX_OUTPUT_MB`); a runaway crawl is stopped and
+  its partial artifact kept, with `RLIMIT_FSIZE` (4×) as the hard backstop
+- **graceful** — SIGTERM first, up to 8 s to flush, then SIGKILL: feroxbuster and nuclei
+  buffer their output, so a hard kill loses everything they found
+
+The dashboard shows these as *time box reached* and *output cap*, not as failures.
+
 ## Discord bot: one target in, a report per phase
 
 `reconx bot` turns a Discord channel into a recon console. No library, no extra
@@ -735,7 +752,10 @@ cat > ~/.config/reconx/bot.json <<'JSON'
 JSON
 chmod 600 ~/.config/reconx/bot.json
 
+reconx bot --check                           # token · channel · posting · commands
+reconx bot --probe 30                        # attach to the gateway, report what arrives
 reconx bot                                   # connect and register /hunt
+reconx bot --install-unit                    # systemd unit, enabled and started (root)
 reconx bot --dry-run example.com --phases 1  # print the embeds, post nothing
 ```
 
@@ -753,6 +773,14 @@ Accepts `example.com`, `*.example.com`, `https://host/path` or `10.0.0.0/24`.
 **After every phase** the bot posts an embed with the phase's result count, elapsed time,
 artifacts and their line counts, the state of every tool (`✔ ok · ✖ failed · ⏱ timeout`),
 the problems it hit and anything the phase did not attempt. The run ends with a summary.
+
+**If a command answers "The application did not respond"**, the bot is not seeing the
+interaction. Run `reconx bot --check`: it says which hop is broken — a 401 token, a channel
+the bot cannot see, missing **Embed Links**, no registered commands, or an empty allow-list
+(which refuses every command by design). `journalctl -u reconx-bot` then shows one line per
+command (`/status from donut (guild …)`), so "did it even arrive?" is answerable. If the
+bot is not running under systemd, `reconx bot --debug` prints every gateway dispatch and
+`reconx bot --probe 30` listens for interactions without starting a run.
 
 **Safety.** The bot is a client of reconx, not a way around it:
 

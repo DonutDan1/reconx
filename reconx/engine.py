@@ -180,6 +180,9 @@ def run(
                     extra_env=user_env, cancel=cancel)
     ctx = phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=deep, active=active,
                          inject=inject, opts={"caps": caps or {}})
+    # one budget for the whole phase: a phase whose tools each run to their own ceiling
+    # can block a whole engagement (nuclei alone timed out at 3600 s five times)
+    ctx.budget = float(getattr(gov.profile, "phase_budget", 1800))
     # Phases depend on each other (5 merges what 1 found), so they always run in numeric
     # order no matter what order a caller passes — the UI, the API and the CLI included.
     numbers = sorted(dict.fromkeys(int(n) for n in numbers))

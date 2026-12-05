@@ -45,6 +45,11 @@ CAPS = {
     "takeover_hosts": 3000,
     "attack_endpoints": 20,
 }
+# Permutation resolution is the one place where the input list can explode into the
+# millions; cap it and resolve in batches so a timeout costs a batch, not the phase.
+PERMUTE_CAP = 60_000
+PERMUTE_BATCH = 20_000
+
 CAPS_DEEP = {k: v * 4 for k, v in CAPS.items()}
 CAPS_DEEP["js_downloads"] = 1200
 CAPS_DEEP["dir_hosts"] = 40
@@ -139,8 +144,50 @@ class Ctx:
     phase: int | None = None
     attempted: list[str] = field(default_factory=list)
     started: float = field(default_factory=time.time)
+    budget: float | None = None      # seconds this phase may spend in total
 
     # ------------------------------------------------------------------ helpers
+    def run_chunked(self, make_argv, out: str, items: list[str], *, chunk: int,
+                    timeout: int, label: str = "", rate: int | None = None):
+        """Run one tool over many inputs in batches, appending to the same artifact.
+
+        This is the difference between "40 minutes, then 0 lines" and "5 minutes, 4 of 6
+        batches kept": tools that write at the end (puredns resolve) or that never finish
+        on a catch-all target (feroxbuster, nuclei) lose *everything* when the phase clock
+        runs out. Batched, a timeout costs one batch and the artifact keeps growing.
+        """
+        if not items:
+            return None
+        if self.budget is not None and (self.budget - (time.time() - self.started)) <= 20:
+            self.note(f"{label or out}: phase time budget already spent — nothing run")
+            return self.runner.skip([label or out], "phase budget spent")
+        batches = [items[i:i + max(1, chunk)] for i in range(0, len(items), max(1, chunk))]
+        name = label or os.path.basename(str(make_argv(60)[0]))
+        result = None
+        done = 0
+        for number, batch in enumerate(batches, start=1):
+            if self.runner.cancelled():
+                raise RunCancelled()
+            per = timeout
+            if self.budget is not None:
+                remaining = self.budget - (time.time() - self.started)
+                if remaining <= 20:
+                    self.note(f"{name}: stopped after {done} of {len(items)} inputs — "
+                              "phase time budget spent (run this phase alone for the rest)")
+                    break
+                per = int(min(timeout, max(90, remaining)))
+            write_lines(self.path(".chunk_in.txt"), batch)
+            result = self.run(make_argv(per), out, timeout=per, append=(number > 1))
+            state = getattr(result, "state", "ok")
+            done += len(batch)
+            if state in ("timeout", "capped", "killed"):
+                self.note(f"{name}: batch {number} of {len(batches)} {state} — "
+                          f"kept {getattr(result, 'lines', 0)} line(s) from it")
+        self.path(".chunk_in.txt").unlink(missing_ok=True)
+        if done < len(items):
+            self.note(f"{name}: covered {done} of {len(items)} inputs")
+        return result
+
     @property
     def domain(self) -> str:
         return self.eng.domain
@@ -250,6 +297,19 @@ class Ctx:
         """
         if self.runner.cancelled():
             raise RunCancelled()
+        if self.budget is not None:
+            remaining = self.budget - (time.time() - self.started)
+            if remaining <= 45:
+                # Better an honest "not attempted" than a tool that starts and is killed
+                # half way, taking the rest of the phase with it.
+                self.note(f"phase time budget spent — {os.path.basename(argv[0]) if argv else 'tool'} "
+                          "not attempted (raise --deep or run this phase alone)")
+                return self.runner.skip(argv or ["?"], "phase budget spent")
+            asked = kw.get("timeout")
+            if asked is None:
+                kw["timeout"] = int(max(60, remaining))
+            else:
+                kw["timeout"] = int(min(asked, remaining))
         if argv:
             self.attempted.append(" ".join(str(part) for part in argv))
         result = self.runner.run(argv, out, **kw)
@@ -539,7 +599,7 @@ def phase2_active(ctx: Ctx) -> dict:
         # actually exercised in the round instead of only being mentioned in a note
         write_lines(ctx.path(".gungnir_roots.txt"), [dom])
         ctx.run(["gungnir", "-r", str(ctx.path(".gungnir_roots.txt")), "-j"],
-                "subs_gungnir.txt", timeout=120)
+                "subs_gungnir.txt", timeout=120, window=True)
         ctx.path(".gungnir_roots.txt").unlink(missing_ok=True)
         if ctx.path("subs_gungnir.txt").exists():
             produced.append("subs_gungnir.txt"); used.append("gungnir (120s window)")
@@ -555,12 +615,26 @@ def phase2_active(ctx: Ctx) -> dict:
                 "subs_permuted_raw.txt", timeout=600)
         raw = ctx.path("subs_permuted_raw.txt")
         if raw.exists() and count_lines(raw):
+            permuted = read_lines(raw)
+            # gotator on a big base list yields millions of candidates; puredns resolve
+            # writes only when it finishes, so a 1200 s timeout returned nothing at all
+            # (three engagements in a row). Batched, each timeout costs one batch.
+            if len(permuted) > PERMUTE_CAP:
+                ctx.note(f"{len(permuted):,} permutations — resolving the first "
+                         f"{PERMUTE_CAP:,} (cap)")
+                permuted = permuted[:PERMUTE_CAP]
             if ctx.on("puredns") and resolvers:
-                ctx.run(["puredns", "resolve", str(raw), "-r", str(resolvers), "-q"],
-                        "subs_permuted.txt", timeout=1200)
+                ctx.run_chunked(
+                    lambda secs: ["puredns", "resolve", str(ctx.path(".chunk_in.txt")),
+                                  "-r", str(resolvers), "-q",
+                                  "--rate-limit", str(max(600, prof.httpx_threads * 20))],
+                    "subs_permuted.txt", permuted, chunk=PERMUTE_BATCH,
+                    timeout=600, label="puredns resolve")
             elif ctx.on("dnsx"):
-                ctx.run(["dnsx", "-silent", "-t", str(prof.httpx_threads)],
-                        "subs_permuted.txt", stdin_path=raw, timeout=1200)
+                ctx.run_chunked(
+                    lambda secs: ["dnsx", "-silent", "-t", str(prof.httpx_threads)],
+                    "subs_permuted.txt", permuted, chunk=PERMUTE_BATCH,
+                    timeout=600, label="dnsx resolve")
         if ctx.path("subs_permuted.txt").exists():
             used.append("gotator")
 
@@ -961,10 +1035,13 @@ def phase7_urls(ctx: Ctx) -> dict:
     crawl_targets = alive[: ctx.caps["crawl_hosts"]]
     if ctx.on("katana") and crawl_targets:
         write_lines(ctx.path(".katana_in.txt"), crawl_targets)
+        # 13.7M lines came out of one katana call: no rate limit, no response-size cap,
+        # depth 3 over a link farm. Bounded, it is the same coverage without the 1.4 GB.
         ctx.run(["katana", "-list", str(ctx.path(".katana_in.txt")),
-                 "-d", str(prof.katana_depth), "-c", str(prof.katana_concurrency),
-                 "-jc", "-silent", "-fs", "rdn", "-timeout", "10"],
-                "urls_katana.txt", timeout=1800,
+                 "-d", str(min(prof.katana_depth, 3)), "-c", str(prof.katana_concurrency),
+                 "-jc", "-silent", "-fs", "rdn", "-timeout", "5", "-retry", "1",
+                 "-rl", "120", "-mrs", "1048576"],
+                "urls_katana.txt", timeout=1200,
                 fallback=[{"argv": ["gospider", "-S", str(ctx.path(".katana_in.txt")),
                                     "-d", str(prof.katana_depth), "-q", "--no-redirect"],
                            "timeout": 1800}])
@@ -1023,18 +1100,28 @@ def phase7_urls(ctx: Ctx) -> dict:
     produced.append("params.txt")
 
     if params and ctx.on("arjun"):
-        # arjun sends a request per parameter guess per endpoint; on the light
-        # profile that is minutes for very little, so keep the sample small.
-        budget = min(ctx.caps["param_endpoints"], 4 if prof.name == "light" else 20)
+        # arjun sends ~10k guesses per endpoint: measured at ~2 minutes each, so 20
+        # endpoints is 40 minutes of phase time and 3 runs died at the 900 s ceiling
+        # with nothing. Size the sample to what the clock can finish.
+        per_endpoint = 130.0
+        remaining = None if ctx.budget is None else ctx.budget - (time.time() - ctx.started)
+        allow = (4 if prof.name == "light" else 20) if remaining is None \
+            else max(1, int(remaining // per_endpoint))
+        budget = max(1, min(ctx.caps["param_endpoints"],
+                            allow if ctx.deep else min(allow, 6)))
         sample = params[:budget]
         write_lines(ctx.path(".arjun_in.txt"), sample)
-        res = ctx.run(["arjun", "-i", str(ctx.path(".arjun_in.txt")), "-oT",
-                       str(ctx.path("arjun_params.txt")), "-q", "-t",
-                       str(max(5, prof.ffuf_threads))],
-                      None, timeout=300 if prof.name == "light" else 900)
+        # one -t, not two (the second silently overrode the first); --stable works around
+        # arjun's own "AttributeError: 'dict' object has no attribute 'status_code'" on
+        # responses that do not behave like the probe
+        res = ctx.run(["arjun", "-i", str(ctx.path(".arjun_in.txt")),
+                       "-t", str(max(5, min(20, prof.ffuf_threads))), "--stable",
+                       "-oT", str(ctx.path("arjun_params.txt")), "-q"],
+                      None, timeout=min(900, int(budget * per_endpoint * 1.5)))
         if res.timed_out:
-            ctx.note(f"arjun timed out after {budget} endpoints — rerun phase 7 "
+            ctx.note(f"arjun timed out after {budget} endpoint(s) — rerun phase 7 "
                      "with --deep for the full parameter sweep")
+        ctx.note(f"arjun: {budget} endpoint(s) of {len(params)} with parameters")
         ctx.path(".arjun_in.txt").unlink(missing_ok=True)
         if ctx.path("arjun_params.txt").exists():
             produced.append("arjun_params.txt"); used.append("arjun")
@@ -1160,10 +1247,19 @@ def phase8_js(ctx: Ctx) -> dict:
         if target.exists():
             downloaded += 1
             continue
-        res = ctx.run(["curl", "-fsSL", "--max-time", "15", "--max-filesize", "3000000", url],
-                      str(target.relative_to(ctx.artifacts)), timeout=25)
-        if res.ok and target.exists() and target.stat().st_size:
-            downloaded += 1
+        # Historical URL lists are full of http:// hosts that now only answer on 443:
+        # 204 curls in one engagement died with "Failed to connect ... port 80". Try the
+        # https form first, fall back to the URL as discovered.
+        candidates = [url]
+        if url.startswith("http://"):
+            candidates.insert(0, "https://" + url[len("http://"):])
+        for attempt in candidates:
+            res = ctx.run(["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "15",
+                           "--max-filesize", "3000000", attempt],
+                          str(target.relative_to(ctx.artifacts)), timeout=25)
+            if res.ok and target.exists() and target.stat().st_size:
+                downloaded += 1
+                break
     if downloaded:
         produced.append("js_downloads/")
         ctx.note(f"downloaded {downloaded} JS files (cap {limit})")
@@ -1350,10 +1446,15 @@ def phase9_dirs(ctx: Ctx) -> dict:
         # wrote feroxbuster's config banner + status-decorated lines into the
         # artifact, and phase 9 then counted 4,629 "directories" that were a
         # YAML dump.
+        # --time-limit makes feroxbuster stop itself and flush; being SIGKILLed at the
+        # phase clock returned 0 lines after 2402 s. --rate-limit keeps a catch-all
+        # ("every path is 200") from turning 4 700 words into 562 350 findings.
         ctx.run(["feroxbuster", "--stdin", "-w", str(wl), "-t", str(prof.ffuf_threads),
                  "-d", "2", "-k", "--silent", "--no-state",
+                 "--rate-limit", "150", "--time-limit", "12m", "-L", "2",
                  "-x", "php,html,json,js,txt,bak,old,zip,tar,gz"],
-                "dirs_ferox.txt", stdin_path=ctx.path(".fe_in.txt"), timeout=2400)
+                "dirs_ferox.txt", stdin_path=ctx.path(".fe_in.txt"), timeout=900,
+                window=True)
         if not ctx.dry_run:
             urls = _clean_dir_urls(read_lines(ctx.path("dirs_ferox.txt")))
             write_lines(ctx.path("dirs_ferox.txt"), urls)
@@ -1566,20 +1667,49 @@ def phase12_vuln(ctx: Ctx) -> dict:
     targets = hosts[: ctx.caps["nuclei_hosts"]]
     write_lines(ctx.path(".nuclei_in.txt"), targets)
     if ctx.on("nuclei"):
-        ctx.run(["nuclei", "-list", str(ctx.path(".nuclei_in.txt")),
-                 "-severity", "critical,high,medium", "-rl", str(prof.nuclei_rate),
-                 "-c", str(prof.nuclei_bulk), "-bs", str(prof.nuclei_bulk * 2),
-                 "-H", "X-Forwarded-For: 127.0.0.1", "-silent", "-no-color",
-                 "-stats", "-stats-interval", "60",
-                 "-o", str(ctx.path("nuclei.txt"))],
-                None, timeout=3600)
+        # The arithmetic nobody did: 14,213 templates, 4,798 of them CVEs, at -rl 50 and
+        # 500 hosts is tens of hours of requests. Every nuclei run therefore hit its
+        # 3600 s ceiling with 0 findings, blocked the phase, and took the downstream
+        # phases with it. So: a fast high-signal pass over every host, then as much of the
+        # CVE corpus as the remaining budget can actually finish — and a note saying what
+        # was covered. Batched, so a timeout costs one batch instead of everything.
+        rate = max(prof.nuclei_rate, 3 * prof.nuclei_rate if ctx.deep else prof.nuclei_rate)
+        base = ["nuclei", "-list", str(ctx.path(".chunk_in.txt")),
+                "-rl", str(rate), "-c", str(prof.nuclei_bulk),
+                "-bs", str(prof.nuclei_bulk * 2), "-timeout", "5", "-retries", "1",
+                "-ni", "-duc", "-etags", "dos,fuzz,intrusive",
+                "-silent", "-no-color", "-H", "X-Forwarded-For: 127.0.0.1"]
+
+        # Pass A — fast, high-signal templates, every host.
+        ctx.run_chunked(
+            lambda secs: [*base, "-t", "http/misconfiguration/", "-t", "http/exposures/",
+                          "-t", "http/takeovers/", "-t", "http/default-logins/",
+                          "-t", "http/miscellaneous/", "-severity", "critical,high,medium"],
+            "nuclei.txt", targets, chunk=25, timeout=420, label="nuclei quick")
         produced.append("nuclei.txt"); used.append("nuclei")
-        ctx.run(["nuclei", "-list", str(ctx.path(".nuclei_in.txt")),
-                 "-t", "http/exposures/", "-rl", str(prof.nuclei_rate), "-silent",
-                 "-no-color", "-o", str(ctx.path("nuclei_exposures.txt"))],
-                None, timeout=1800)
-        if ctx.path("nuclei_exposures.txt").exists():
-            produced.append("nuclei_exposures.txt")
+
+        # Pass B — the CVE corpus, sized to what the clock can finish.
+        cve_templates = 4798          # `nuclei -tl | grep -c http/cves/`, 0.29.x
+        remaining = None if ctx.budget is None else ctx.budget - (time.time() - ctx.started)
+        if remaining is not None and remaining > 120:
+            fit = max(1, int((remaining - 60) * rate / cve_templates))
+            cve_hosts = targets[: max(1, min(fit, len(targets)))]
+        else:
+            cve_hosts = targets[:1]
+        if cve_hosts:
+            ctx.run_chunked(
+                lambda secs: [*base, "-t", "http/cves/",
+                              "-severity", "critical,high" if not ctx.deep
+                              else "critical,high,medium"],
+                "nuclei_cves.txt", cve_hosts, chunk=max(1, min(10, len(cve_hosts))),
+                timeout=600, label="nuclei cves")
+            produced.append("nuclei_cves.txt")
+            ctx.note(f"nuclei: {len(targets)} host(s) through the quick set at {rate} req/s; "
+                     f"CVE corpus covered {len(cve_hosts)} of {len(targets)} "
+                     f"(~{cve_templates:,} templates, need ~{cve_templates // max(1, rate)}s "
+                     "per host)")
+        else:
+            ctx.note("nuclei: no budget left for the CVE corpus — quick set only")
     else:
         ctx.note("nuclei missing — no template scanning")
     ctx.path(".nuclei_in.txt").unlink(missing_ok=True)

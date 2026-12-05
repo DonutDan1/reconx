@@ -53,6 +53,7 @@ class Profile:
     web_wordlist: str
     max_rss_mb: int           # RLIMIT_AS per child
     default_timeout: int      # seconds per tool call
+    phase_budget: int = 1800  # seconds a whole phase may spend, across its tools
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -64,18 +65,21 @@ PROFILES = {
         nuclei_rate=15, nuclei_bulk=5, katana_concurrency=3, katana_depth=2,
         dns_wordlist="subdomains-top5k.txt", web_wordlist="common.txt",
         max_rss_mb=1024, default_timeout=600,
+        phase_budget=900,
     ),
     "normal": Profile(
         name="normal", jobs=2, ffuf_threads=40, httpx_threads=50, naabu_rate=1000,
         nuclei_rate=50, nuclei_bulk=15, katana_concurrency=8, katana_depth=3,
         dns_wordlist="subdomains-top20k.txt", web_wordlist="raft-medium-directories.txt",
         max_rss_mb=1536, default_timeout=900,
+        phase_budget=1800,
     ),
     "aggressive": Profile(
         name="aggressive", jobs=4, ffuf_threads=80, httpx_threads=100, naabu_rate=3000,
         nuclei_rate=150, nuclei_bulk=25, katana_concurrency=15, katana_depth=4,
         dns_wordlist="bitquark-subdomains-top100000.txt", web_wordlist="raft-large-directories.txt",
         max_rss_mb=2048, default_timeout=1200,
+        phase_budget=2700,
     ),
 }
 
@@ -88,6 +92,10 @@ class Governor:
     jobs_override: int | None = None
     nice: int = 15
     ionice_class: int = 3          # idle, only when nothing better to do
+    # 4x the output cap, so a legitimately large intermediate file still fits
+    file_size_limit: int = field(
+        default_factory=lambda: 4 * int(os.environ.get("RECONX_MAX_OUTPUT_MB", "256"))
+        * 1024 * 1024)
     _has_nice: bool = field(default=False, init=False)
     _has_ionice: bool = field(default=False, init=False)
 
@@ -170,6 +178,12 @@ class Governor:
                 import resource
 
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                # Hard backstop for a tool that writes without end (katana on a link farm
+                # produced 1.4 GB of stdout). The soft cap in Runner stops it gracefully
+                # and keeps the partial artifact; this one bounds the damage to the disk.
+                if self.file_size_limit:
+                    resource.setrlimit(resource.RLIMIT_FSIZE,
+                                       (self.file_size_limit, self.file_size_limit))
             except Exception:
                 pass
 

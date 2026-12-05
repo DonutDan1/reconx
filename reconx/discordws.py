@@ -35,6 +35,10 @@ class DiscordError(RuntimeError):
     pass
 
 
+class _Idle(Exception):
+    """No frame arrived within the read timeout — normal, the gateway is just quiet."""
+
+
 class Rest:
     """The bits of the HTTP API a bot needs."""
 
@@ -66,8 +70,10 @@ class Rest:
     def get(self, path: str) -> dict:
         return self._call("GET", path)
 
-    def post(self, path: str, payload: dict | None = None) -> dict:
-        return self._call("POST", path, payload or {})
+    def post(self, path: str, payload: dict | None = None, auth: bool = True) -> dict:
+        """Interaction callbacks and webhook executions carry their own token and must
+        not send the bot token — pass ``auth=False`` for those."""
+        return self._call("POST", path, payload or {}, auth=auth)
 
     def put(self, path: str, payload) -> dict:
         return self._call("PUT", path, payload)
@@ -99,6 +105,10 @@ class Rest:
     def interaction_followup(self, application_id: str, token: str, payload: dict) -> dict:
         return self.post(f"/webhooks/{application_id}/{token}", payload, auth=False)
 
+    def interaction_message(self, interaction_id: str, token: str, payload: dict) -> dict:
+        """Reply immediately with a message (type 4) instead of deferring (type 5)."""
+        return self.interaction_reply(interaction_id, token, {"type": 4, "data": payload})
+
     def edit_original(self, application_id: str, token: str, payload: dict) -> dict:
         return self.patch(f"/webhooks/{application_id}/{token}/messages/@original", payload)
 
@@ -107,6 +117,8 @@ class _WebSocket:
     """Just enough RFC 6455 for the Discord gateway: text frames, ping/pong, close."""
 
     def __init__(self, url: str, timeout: float = 30):
+        self._buf = b""
+        self._frag: bytearray | None = None
         if not url.startswith("wss://"):
             raise DiscordError("gateway url must be wss://")
         rest = url[len("wss://"):]
@@ -130,10 +142,11 @@ class _WebSocket:
         if b"101" not in status:
             raise DiscordError(f"gateway refused the upgrade: {status!r}")
         self._buf = buf.split(b"\r\n\r\n", 1)[1]
+        self.set_timeout(timeout)
 
-    def send(self, payload: dict) -> None:
-        data = json.dumps(payload).encode()
-        header = bytearray([0x81])
+    def send_frame(self, opcode: int, data: bytes) -> None:
+        """One masked client frame."""
+        header = bytearray([0x80 | opcode])
         mask = os.urandom(4)
         n = len(data)
         if n < 126:
@@ -147,6 +160,20 @@ class _WebSocket:
         header += mask
         self.sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
+    def send(self, payload: dict) -> None:
+        self.send_frame(0x1, json.dumps(payload).encode())
+
+    def set_timeout(self, seconds: float) -> None:
+        """How long a read may block before returning "nothing arrived".
+
+        Must stay above the heartbeat interval: a healthy gateway is silent between
+        heartbeats, and a short timeout turns that silence into a reconnect loop.
+        """
+        try:
+            self.sock.settimeout(float(seconds))
+        except OSError:
+            pass
+
     def _read(self, n: int) -> bytes:
         out = b""
         while len(out) < n:
@@ -155,32 +182,63 @@ class _WebSocket:
                 self._buf = self._buf[len(take):]
                 out += take
                 continue
-            chunk = self.sock.recv(max(4096, n - len(out)))
+            try:
+                chunk = self.sock.recv(max(4096, n - len(out)))
+            except (socket.timeout, TimeoutError):
+                if not out and not self._buf:
+                    raise _Idle from None      # nothing happening; that is not an error
+                raise DiscordError("gateway stalled mid-frame") from None
             if not chunk:
                 raise DiscordError("gateway closed")
             self._buf = chunk
         return out
 
     def recv(self) -> dict | None:
-        b1, b2 = self._read(2)
-        opcode = b1 & 0x0F
-        length = b2 & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._read(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._read(8))[0]
-        payload = self._read(length)
-        if opcode == 0x8:
-            raise DiscordError("gateway sent close")
-        if opcode == 0x9:
-            self.send({"op": 10, "d": payload.decode("utf-8", "replace")})
-            return None
-        if opcode not in (0x1, 0x2):
-            return None
-        try:
-            return json.loads(payload.decode())
-        except json.JSONDecodeError:
-            return None
+        """The next JSON message, or None when the socket is merely quiet.
+
+        Frames are reassembled: the gateway is free to split a large dispatch (a big
+        READY payload, a guild dump) across continuation frames, and treating each
+        piece as a message would silently drop the event.
+        """
+        while True:
+            try:
+                b1, b2 = self._read(2)
+            except _Idle:
+                return None
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read(8))[0]
+            payload = self._read(length) if length else b""
+
+            if opcode == 0x8:
+                raise DiscordError("gateway sent close")
+            if opcode == 0x9:                       # ping -> pong with the same payload
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x0:                       # continuation
+                if self._frag is None:
+                    continue
+                self._frag += payload
+                if not fin:
+                    continue
+                data, self._frag = bytes(self._frag), None
+            elif opcode in (0x1, 0x2):
+                if not fin:
+                    self._frag = bytearray(payload)
+                    continue
+                data = payload
+            else:
+                continue
+            try:
+                return json.loads(data.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                return None
 
     def close(self) -> None:
         try:
@@ -190,11 +248,19 @@ class _WebSocket:
 
 
 class Gateway:
-    """Identify, heartbeat, dispatch — the three things a slash-command bot needs."""
+    """Identify, heartbeat, dispatch — the three things a slash-command bot needs.
+
+    ``on_event(event_type, data)`` receives the *dispatch body*, not the gateway
+    envelope: an interaction handler wants ``{"type": 2, "id": …, "token": …, "data": …}``,
+    and handing it ``{"op": 0, "t": …, "d": {…}}`` instead made every command look
+    unhandled — which is precisely how the bot managed to answer nothing at all.
+    """
 
     def __init__(self, token: str, on_event, *, intents: int = INTENTS_GUILDS,
-                 on_ready=None, log=print):
+                 on_ready=None, log=print, debug: bool = False):
         self.token = token
+        self.debug = debug
+        self._ws = None
         self.on_event = on_event
         self.on_ready = on_ready
         self.intents = intents
@@ -204,6 +270,24 @@ class Gateway:
         self._hb_thread: threading.Thread | None = None
         self._hb_interval = 41.25
         self._hb_ack = True
+
+    def _dispatch(self, event: dict) -> None:
+        """Route one dispatch frame to the callbacks, unwrapping the envelope."""
+        kind = event.get("t") or ""
+        body = event.get("d")
+        if not isinstance(body, dict):
+            body = {}
+        if self.debug:
+            self.log(f"← dispatch {kind}")
+        if kind == "READY" and self.on_ready:
+            try:
+                self.on_ready(body)
+            except Exception as exc:                  # noqa: BLE001
+                self.log(f"on_ready failed: {type(exc).__name__}: {exc}")
+        try:
+            self.on_event(kind, body)
+        except Exception as exc:                      # noqa: BLE001
+            self.log(f"event handler failed: {type(exc).__name__}: {exc}")
 
     def _heartbeat(self, ws: _WebSocket) -> None:
         while self.running:
@@ -229,9 +313,13 @@ class Gateway:
         while self.running:
             try:
                 ws = _WebSocket(GATEWAY_URL)
+                self._ws = ws
                 hello = ws.recv() or {}
                 if hello.get("op") == 10:
                     self._hb_interval = hello["d"]["heartbeat_interval"] / 1000.0
+                # Discord is silent between heartbeats: a read timeout shorter than the
+                # interval (the default here was 30 s vs 41.25 s) reconnects forever.
+                ws.set_timeout(max(60.0, self._hb_interval * 2.5))
                 ws.send({"op": 2, "d": {
                     "token": self.token, "intents": self.intents,
                     "properties": {"os": "linux", "browser": "reconx", "device": "reconx"},
@@ -260,15 +348,7 @@ class Gateway:
                         time.sleep(3)
                         raise DiscordError("invalid session")
                     if op == 0:
-                        if event.get("t") == "READY" and self.on_ready:
-                            try:
-                                self.on_ready(event.get("d") or {})
-                            except Exception as exc:      # noqa: BLE001
-                                self.log(f"on_ready failed: {type(exc).__name__}: {exc}")
-                        try:
-                            self.on_event(event)
-                        except Exception as exc:          # noqa: BLE001
-                            self.log(f"event handler failed: {type(exc).__name__}: {exc}")
+                        self._dispatch(event)
             except (DiscordError, OSError, ssl.SSLError) as exc:
                 if not self.running:
                     break
@@ -283,3 +363,8 @@ class Gateway:
 
     def stop(self) -> None:
         self.running = False
+        if self._ws is not None:
+            try:
+                self._ws.close()          # unblocks a recv that is waiting on the socket
+            except Exception:
+                pass

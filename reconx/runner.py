@@ -45,6 +45,8 @@ class Result:
     stderr_tail: str = ""
     skipped: str = ""
     timed_out: bool = False
+    windowed: bool = False          # stopped on purpose (a live feed given a time box)
+    capped: bool = False            # stopped because it wrote an unreasonable amount
     bytes_out: int = 0
     killed_rss: bool = False
     cancelled: bool = False
@@ -60,8 +62,12 @@ class Result:
             return "stopped"
         if self.skipped:
             return "skipped"
+        if self.windowed:
+            return "window"
         if self.timed_out:
             return "timeout"
+        if self.capped:
+            return "capped"
         if self.killed_rss:
             return "killed"
         if self.stderr_tail and NEEDS_KEY.search(self.stderr_tail):
@@ -69,8 +75,11 @@ class Result:
             return "needs-key"
         if self.returncode == 0:
             return "empty" if not self.lines else "ok"
-        # a fetch that 404s is not a failure of the run
-        return "nofetch" if self.returncode in (22, 63) and not self.lines else "failed"
+        # a fetch that 404s, cannot connect, or times out is not a failure of the run:
+        # the URL was discovered, the host simply does not answer it. 204 curls against
+        # http://-only historical URLs were counted as tool failures before this.
+        return ("nofetch" if self.returncode in (7, 22, 28, 52, 63) and not self.lines
+                else "failed")
 
     def as_dict(self) -> dict:
         return {
@@ -79,6 +88,7 @@ class Result:
             "lines": self.lines, "seconds": round(self.seconds, 2),
             "stderr_tail": self.stderr_tail, "skipped": self.skipped,
             "timed_out": self.timed_out, "killed_rss": self.killed_rss,
+            "windowed": self.windowed, "capped": self.capped,
             "cancelled": self.cancelled, "state": self.state,
             "ok": self.ok,
         }
@@ -89,6 +99,14 @@ class Runner:
 
     def cancelled(self) -> bool:
         return bool(self.cancel is not None and self.cancel.is_set())
+
+    # One crawl or directory brute-force can otherwise fill the disk: 13.7M lines of
+    # katana output was 1.4 GB. The cap is generous — no legitimate artifact is this big.
+    max_output_bytes: int = int(os.environ.get("RECONX_MAX_OUTPUT_MB", "256")) * 1024 * 1024
+
+    def skip(self, argv: list[str], reason: str) -> Result:
+        """A result that says "not run, and why" — never a silent gap."""
+        return Result(list(argv), 0, None, 0, 0.0, skipped=reason)
 
     def __init__(self, governor: Governor, log_dir: Path, artifacts: Path,
                  on_event=None, dry_run: bool = False, extra_env: dict | None = None,
@@ -116,7 +134,14 @@ class Runner:
     def run(self, argv: list[str], out_name: str | None = None, *,
             stdin_path: Path | None = None, timeout: int | None = None,
             env: dict | None = None, cwd: Path | None = None,
-            expect_nonzero: bool = False, label: str = "", append: bool = False) -> Result:
+            expect_nonzero: bool = False, label: str = "", append: bool = False,
+            window: bool = False, max_output_bytes: int | None = None) -> Result:
+        """Run one tool.
+
+        ``window`` marks a tool that is *meant* to be cut off after ``timeout`` (a live
+        certificate-transparency feed). It is reported as "window", not as a timeout, so
+        a deliberate time box stops looking like a fault.
+        """
         """Run one tool, streaming stdout into ``artifacts/<out_name>``.
 
         ``append=False`` (default) replaces the artifact so a re-run is clean;
@@ -175,8 +200,11 @@ class Runner:
 
         proc = None
         timed_out = False
+        windowed = False
+        capped = False
         killed_rss = False
         stopped = False
+        cap_bytes = max_output_bytes if max_output_bytes is not None else self.max_output_bytes
         err_tail = ""
         try:
             with open(stderr_file, "wb") as err_fh:
@@ -200,7 +228,7 @@ class Runner:
                     pass
                 while True:
                     try:
-                        proc.wait(timeout=0.5)
+                        proc.wait(timeout=0.25)
                         break
                     except subprocess.TimeoutExpired:
                         pass
@@ -210,10 +238,24 @@ class Runner:
                         proc.wait(timeout=10)
                         break
                     if time.time() > deadline:
-                        timed_out = True
+                        if window:
+                            windowed = True
+                        else:
+                            timed_out = True
                         self._kill_group(proc)
                         proc.wait(timeout=10)
                         break
+                    if cap_bytes and tmp_out is not None:
+                        try:
+                            if tmp_out.stat().st_size > cap_bytes:
+                                # 13.7M lines from one crawl was 1.4 GB of stdout and an
+                                # artifact nobody can read; stop and keep what we have.
+                                capped = True
+                                self._kill_group(proc, grace=8.0)
+                                proc.wait(timeout=10)
+                                break
+                        except OSError:
+                            pass
                     rss = tree_rss_bytes(proc.pid)
                     if rss and rss > limit:
                         # One runaway tool must not push the box into swap.
@@ -252,7 +294,12 @@ class Runner:
 
         res = Result(argv, proc.returncode if proc else -1, out_path, lines,
                      time.time() - started, err_tail, timed_out=timed_out,
-                     bytes_out=size, killed_rss=killed_rss, cancelled=stopped)
+                     bytes_out=size, killed_rss=killed_rss, cancelled=stopped,
+                     windowed=windowed, capped=capped)
+        if window and not res.windowed and res.returncode not in (0,) and res.lines:
+            # feroxbuster exits 1 when its own --time-limit trips, with no message; that
+            # is the tool stopping on purpose, not a failure to report
+            res.windowed = True
         if stopped:
             self._log_command(res, phase=label)
             self._emit("cancel", label=label, rc=res.returncode)
@@ -305,7 +352,13 @@ class Runner:
 
     # ----------------------------------------------------------------- helpers
     @staticmethod
-    def _kill_group(proc: subprocess.Popen) -> None:
+    def _kill_group(proc: subprocess.Popen, grace: float = 2.0) -> None:
+        """Ask, then insist.
+
+        Two seconds was not enough for tools that buffer their output: feroxbuster and
+        nuclei were being SIGKILLed with a full stdout buffer and the artifact came back
+        empty after 40 minutes of scanning. A longer grace lets them flush and exit 0.
+        """
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         except Exception:
@@ -313,7 +366,11 @@ class Runner:
                 proc.terminate()
             except Exception:
                 pass
-        time.sleep(2)
+        deadline = time.time() + max(0.5, grace)
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return
+            time.sleep(0.2)
         try:
             if proc.poll() is None:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)

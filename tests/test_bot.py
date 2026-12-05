@@ -1,4 +1,5 @@
 """The Discord bot: config, authorisation, formatting, and the dry-run path."""
+import inspect
 import json
 import os
 import tempfile
@@ -144,6 +145,450 @@ class TestRunEmbed(unittest.TestCase):
         self.assertIn("phase 1", embed["description"])
         self.assertIn("phase 9", embed["description"])
         self.assertIn("5 ok", str(embed["fields"]))
+
+
+class _StubSock:
+    """A socket that answers from a script: bytes, or the exception to raise."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.timeouts = []
+
+    def recv(self, n):
+        if not self.script:
+            raise TimeoutError("timed out")
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def settimeout(self, seconds):
+        self.timeouts.append(seconds)
+
+    def close(self):
+        pass
+
+
+def _ws(script):
+    from reconx.discordws import _WebSocket
+
+    ws = object.__new__(_WebSocket)
+    ws._buf = b""
+    ws.sock = _StubSock(script)
+    return ws
+
+
+class TestGatewayReads(unittest.TestCase):
+    def test_silence_is_not_a_disconnect(self):
+        """A healthy gateway says nothing between heartbeats — that must not reconnect."""
+        ws = _ws([TimeoutError("timed out")])
+        self.assertIsNone(ws.recv())
+
+    def test_a_frame_still_arrives(self):
+        import json
+
+        payload = json.dumps({"op": 0, "t": "READY", "d": {}}).encode()
+        frame = bytes([0x81, 0x80 | len(payload)]) + payload
+        self.assertEqual(_ws([frame]).recv()["t"], "READY")
+
+    def test_a_stall_mid_frame_is_an_error(self):
+        from reconx.discordws import DiscordError
+
+        ws = _ws([b"\x81", TimeoutError("timed out")])   # one header byte, then silence
+        with self.assertRaises(DiscordError):
+            ws.recv()
+
+    def test_read_timeout_follows_the_heartbeat_interval(self):
+        ws = _ws([])
+        ws.set_timeout(103.125)
+        self.assertEqual(ws.sock.timeouts, [103.125])
+
+    def test_default_timeout_outlives_the_interval(self):
+        from reconx import discordws
+
+        source = inspect.getsource(discordws.Gateway.run)
+        self.assertIn("_hb_interval * 2.5", source,
+                      "a read timeout below the heartbeat interval loops forever")
+
+
+class TestFrameAssembly(unittest.TestCase):
+    def test_a_dispatch_split_across_frames_is_one_message(self):
+        import json
+        import socket as _socket
+
+        from reconx.discordws import _WebSocket
+
+        left, right = _socket.socketpair()
+        ws = object.__new__(_WebSocket)
+        ws._buf = b""
+        ws._frag = None
+        ws.sock = left
+        left.settimeout(0.5)
+        payload = json.dumps({"op": 0, "t": "READY", "d": {"n": 1}}).encode()
+        half = len(payload) // 2
+        try:
+            right.sendall(bytes([0x01, half]) + payload[:half])          # text, FIN=0
+            right.sendall(bytes([0x80, len(payload) - half]) + payload[half:])  # cont, FIN=1
+            self.assertEqual(ws.recv()["t"], "READY")
+        finally:
+            left.close()
+            right.close()
+
+    def test_ping_is_answered_with_a_pong(self):
+        from reconx.discordws import _WebSocket
+
+        class Sock:
+            def __init__(self):
+                self.sent = []
+                self.queue = [b"\x89\x00"]      # ping, no payload
+
+            def recv(self, n):
+                return self.queue.pop(0) if self.queue else (_ for _ in ()).throw(
+                    TimeoutError())
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+        ws = object.__new__(_WebSocket)
+        ws._buf, ws._frag, ws.sock = b"", None, Sock()
+        self.assertIsNone(ws.recv())
+        self.assertEqual(ws.sock.sent[0][0], 0x8A, "opcode 0xA (pong), FIN set")
+
+
+class TestRestInteractionCalls(unittest.TestCase):
+    """The ack call must actually be constructible: `post(..., auth=False)` was not a
+    parameter of `post`, so every acknowledgement raised TypeError before it left the
+    process."""
+
+    def test_interaction_reply_sends_without_the_bot_token(self):
+        from reconx.discordws import Rest
+
+        seen = []
+        rest = Rest("bot-token")
+        rest._call = lambda method, path, payload=None, auth=True: seen.append(
+            (method, path, payload, auth)) or {}
+        rest.interaction_reply("i1", "tok", {"type": 5})
+        self.assertEqual(seen[0][0], "POST")
+        self.assertTrue(seen[0][1].startswith("/interactions/i1/tok/callback"))
+        self.assertFalse(seen[0][3], "the callback must not carry the bot token")
+
+    def test_followup_and_edit_use_the_webhook_path(self):
+        from reconx.discordws import Rest
+
+        seen = []
+        rest = Rest("bot-token")
+        rest._call = lambda method, path, payload=None, auth=True: seen.append(
+            (method, path, auth)) or {}
+        rest.interaction_followup("app1", "tok", {"content": "hi"})
+        rest.edit_original("app1", "tok", {"content": "edited"})
+        self.assertEqual(seen[0], ("POST", "/webhooks/app1/tok", False))
+        self.assertEqual(seen[1], ("PATCH",
+                                   "/webhooks/app1/tok/messages/@original", True))
+
+
+class TestDispatchContract(unittest.TestCase):
+    """The bug that made every command answer "did not respond": the handler was given
+    the gateway envelope ({"op": 0, "t": …, "d": {…}}) instead of the interaction body, so
+    `payload.get("type")` was always None and the command was dropped unacknowledged."""
+
+    def test_the_body_not_the_envelope_reaches_the_handler(self):
+        from reconx.discordws import Gateway
+
+        seen = []
+        gateway = Gateway("t", lambda kind, body: seen.append((kind, body)))
+        interaction = {"type": 2, "id": "i1", "token": "tok",
+                       "data": {"name": "status", "options": []},
+                       "member": {"user": {"id": "42", "username": "d"}, "roles": []}}
+        gateway._dispatch({"op": 0, "s": 7, "t": "INTERACTION_CREATE", "d": interaction})
+        self.assertEqual(seen, [("INTERACTION_CREATE", interaction)])
+        self.assertEqual(seen[0][1].get("type"), 2, "the handler must see a command")
+
+    def test_a_real_frame_gets_acknowledged_end_to_end(self):
+        from reconx import bot
+        from reconx.discordws import Gateway
+
+        base = Path(tempfile.mkdtemp()) / "engagements"
+        base.mkdir(parents=True)
+        made = bot.Bot({"token": "t", "channel_id": "1", "allow_users": ["42"]},
+                       base=base, log=lambda *a, **k: None)
+        calls = []
+
+        class Rest:
+            def interaction_reply(self, iid, token, payload):
+                calls.append(("ack", payload["type"]))
+            def edit_original(self, app, token, payload):
+                calls.append(("edit", payload.get("content", "embeds" in payload)))
+            def send_message(self, *a): return {}
+
+        made.rest = Rest()
+        gateway = Gateway("t", made.handle_interaction)
+        gateway._dispatch({"op": 0, "t": "INTERACTION_CREATE", "d": {
+            "type": 2, "id": "i1", "token": "tok", "application_id": "app-1",
+            "guild_id": "8",
+            "member": {"user": {"id": "42", "username": "donut"}, "roles": []},
+            "data": {"name": "status", "options": []}}})
+
+        import time as _t
+        for _ in range(100):
+            if any(c[0] == "edit" for c in calls):
+                break
+            _t.sleep(0.02)
+        self.assertEqual(calls[0], ("ack", 5), "deferred ack must be sent first")
+        self.assertTrue(any(c[0] == "edit" for c in calls), "the reply must follow")
+
+
+class TestProbe(unittest.TestCase):
+    def _probe(self, fake_gateway, seconds=0.3, ack_raises=None):
+        from reconx import bot
+
+        class FakeRest:
+            def __init__(self, token): self.acks = []
+            def interaction_reply(self, iid, token, payload):
+                if ack_raises:
+                    raise ack_raises
+                self.acks.append((iid, payload))
+                return {}
+
+        lines = []
+        with mock.patch("reconx.discordws.Gateway", fake_gateway), \
+                mock.patch("reconx.discordws.Rest", FakeRest):
+            code = bot.probe({"token": "t"}, seconds=seconds, log=lines.append)
+        return code, "\n".join(lines)
+
+    def test_reports_a_rejected_ack_with_discords_reason(self):
+        from reconx.discordws import DiscordError
+
+        class GW:
+            def __init__(self, token, on_event, on_ready=None, log=print, debug=False):
+                self.on_event, self.on_ready = on_event, on_ready
+            def run(self):
+                self.on_ready({"user": {"username": "reconx"}, "shard": None})
+                self.on_event("INTERACTION_CREATE",
+                              {"id": "1", "token": "tok", "data": {"name": "status"}})
+            def stop(self): pass
+
+        code, text = self._probe(GW, ack_raises=DiscordError("POST callback -> 404"))
+        self.assertEqual(code, 0)
+        self.assertIn("ack failed", text)
+        self.assertIn("404", text)
+
+    def test_reports_when_ready_never_arrives(self):
+        class GW:
+            def __init__(self, *a, **k): self.running = False
+            def run(self): pass
+            def stop(self): pass
+
+        code, text = self._probe(GW)
+        self.assertEqual(code, 1)
+        self.assertIn("never sent READY", text)
+
+    def test_counts_a_delivered_interaction(self):
+        class GW:
+            def __init__(self, token, on_event, on_ready=None, log=print, debug=False):
+                self.on_event, self.on_ready = on_event, on_ready
+            def run(self):
+                self.on_ready({"user": {"username": "reconx"}, "shard": [0, 1]})
+                self.on_event("INTERACTION_CREATE",
+                              {"id": "1", "token": "tok", "data": {"name": "status"}})
+            def stop(self): pass
+
+        code, text = self._probe(GW)
+        self.assertEqual(code, 0)
+        self.assertIn("/status", text)
+        self.assertIn("gateway path works", text)
+        self.assertIn("ack:", text)
+
+
+class TestRealSocketIdle(unittest.TestCase):
+    def test_real_socket_silence_then_a_frame(self):
+        """The bug that produced "The application did not respond": a healthy gateway is
+        silent until the next heartbeat, so the socket read must time out *softly*."""
+        import json
+        import socket as _socket
+
+        from reconx.discordws import _WebSocket
+
+        left, right = _socket.socketpair()
+        ws = object.__new__(_WebSocket)
+        ws._buf = b""
+        ws.sock = left
+        left.settimeout(0.2)
+        try:
+            self.assertIsNone(ws.recv(), "silence must not look like a disconnect")
+            payload = json.dumps({"op": 0, "t": "INTERACTION_CREATE", "d": {}}).encode()
+            right.sendall(bytes([0x81, 0x80 | len(payload)]) + payload)
+            event = ws.recv()
+            self.assertEqual(event["t"], "INTERACTION_CREATE")
+        finally:
+            left.close()
+            right.close()
+
+
+class TestServiceUnit(unittest.TestCase):
+    def test_names_the_binary_and_config_it_will_use(self):
+        from reconx import bot
+
+        unit = bot.service_unit(exec_path="/usr/local/bin/reconx")
+        self.assertIn("ExecStart=/usr/local/bin/reconx bot --config", unit)
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("WantedBy=multi-user.target", unit)
+        self.assertTrue(unit.endswith("\n"))
+
+    def test_carries_reconx_home_when_it_is_set(self):
+        from reconx import bot
+
+        with mock.patch.dict(os.environ, {"RECONX_HOME": "/srv/reconx"}):
+            self.assertIn("Environment=RECONX_HOME=/srv/reconx", bot.service_unit("reconx"))
+
+    def test_install_unit_writes_and_enables(self):
+        from reconx import bot
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("shutil.which", lambda name: "/bin/" + name), \
+                mock.patch("subprocess.run",
+                           return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run, \
+                mock.patch.object(bot, "Path", lambda t: Path(tmp) / "unit"):
+            self.assertEqual(bot.install_unit(log=lambda *a: None), 0)
+            self.assertIn("ExecStart", (Path(tmp) / "unit").read_text())
+            self.assertEqual(run.call_count, 2)
+
+
+class TestCheck(unittest.TestCase):
+    def _run(self, fake):
+        from reconx import bot
+
+        lines = []
+        with mock.patch("reconx.discordws.Rest", lambda token: fake):
+            code = bot.check({"token": "t", "channel_id": "1578787477983072356",
+                              "guild_id": "874340696734187571",
+                              "allow_users": ["874340696734187571"]}, log=lines.append)
+        return code, "\n".join(lines)
+
+    def test_passes_when_every_hop_answers(self):
+        class Fake:
+            def me(self): return {"id": "1093000000000000001", "username": "reconx",
+                                  "discriminator": "0"}
+            def get(self, path): return {"name": "chan", "type": 0,
+                                         "guild_id": "874340696734187571",
+                                         "commands": []} if "commands" not in path \
+                else [{"name": "hunt"}, {"name": "status"}]
+            def send_message(self, c, p): return {"id": "m1"}
+            def delete(self, path): return {}
+
+        code, text = self._run(Fake())
+        self.assertEqual(code, 0, text)
+        self.assertIn("connected as reconx", text)
+        self.assertIn("/hunt", text)
+
+    def test_catches_a_missing_embed_permission(self):
+        from reconx.discordws import DiscordError
+
+        class Fake:
+            def me(self): return {"id": "1", "username": "reconx"}
+            def get(self, path): return {"name": "chan", "guild_id": "8", "commands": []} \
+                if "commands" not in path else [{"name": "hunt"}]
+            def send_message(self, c, p):
+                raise DiscordError("POST messages -> 403 Missing Permissions")
+            def delete(self, path): return {}
+
+        code, text = self._run(Fake())
+        self.assertEqual(code, 1)
+        self.assertIn("cannot post an embed", text)
+        self.assertIn("Embed Links", text)
+
+    def test_catches_a_bad_token(self):
+        from reconx.discordws import DiscordError
+
+        class Fake:
+            def me(self): raise DiscordError("GET users/@me -> 401 401: Unauthorized")
+
+        code, text = self._run(Fake())
+        self.assertEqual(code, 1)
+        self.assertIn("401", text)
+
+    def test_catches_a_username_where_an_id_belongs(self):
+        from reconx import bot
+
+        class Fake:
+            def me(self): return {"id": "1", "username": "reconx"}
+            def get(self, path): return {"name": "c", "guild_id": "8", "commands": []} \
+                if "commands" not in path else [{"name": "hunt"}]
+            def send_message(self, c, p): return {"id": "m1"}
+            def delete(self, path): return {}
+
+        lines = []
+        with mock.patch("reconx.discordws.Rest", lambda token: Fake()):
+            code = bot.check({"token": "t", "channel_id": "9", "guild_id": "8",
+                              "allow_users": ["donut"]}, log=lines.append)
+        self.assertEqual(code, 1)
+        self.assertIn("look like names, not ids", "\n".join(lines))
+
+    def test_accepts_real_snowflakes(self):
+        from reconx import bot
+
+        class Fake:
+            def me(self): return {"id": "1", "username": "reconx"}
+            def get(self, path): return {"name": "c", "guild_id": "874340696734187571",
+                                         "commands": []} if "commands" not in path \
+                else [{"name": "hunt"}]
+            def send_message(self, c, p): return {"id": "m1"}
+            def delete(self, path): return {}
+
+        lines = []
+        with mock.patch("reconx.discordws.Rest", lambda token: Fake()):
+            code = bot.check({"token": "t", "channel_id": "1578787477983072356",
+                              "guild_id": "874340696734187571",
+                              "allow_users": ["874340696734187571"]}, log=lines.append)
+        self.assertEqual(code, 0, "\n".join(lines))
+
+    def test_catches_an_empty_allow_list(self):
+        from reconx import bot
+
+        class Fake:
+            def me(self): return {"id": "1", "username": "reconx"}
+            def get(self, path): return {"name": "c", "guild_id": "8", "commands": []} \
+                if "commands" not in path else [{"name": "hunt"}]
+            def send_message(self, c, p): return {"id": "m1"}
+            def delete(self, path): return {}
+
+        lines = []
+        with mock.patch("reconx.discordws.Rest", lambda token: Fake()):
+            code = bot.check({"token": "t", "channel_id": "9", "guild_id": "8",
+                              "allow_users": [], "allow_all": False}, log=lines.append)
+        self.assertEqual(code, 1)
+        self.assertIn("every command will be refused", "\n".join(lines))
+
+
+class TestInteractionReply(unittest.TestCase):
+    def test_uses_the_application_id_from_the_interaction(self):
+        """READY can lag; the payload always carries it, so the reply cannot go missing."""
+        from reconx import bot
+
+        base = Path(tempfile.mkdtemp()) / "engagements"
+        base.mkdir(parents=True)
+        made = bot.Bot({"token": "t", "channel_id": "1", "allow_users": ["42"]},
+                       base=base, log=lambda *a, **k: None)
+        calls = []
+
+        class Rest:
+            def interaction_reply(self, *a): calls.append(("ack", a))
+            def edit_original(self, app, token, payload): calls.append(("edit", app, token))
+            def send_message(self, *a): return {}
+
+        made.rest = Rest()
+        made.handle_interaction("INTERACTION_CREATE", {
+            "type": 2, "id": "i1", "token": "tok", "application_id": "app-123",
+            "member": {"user": {"id": "42", "username": "donut"}, "roles": []},
+            "guild_id": "8", "data": {"name": "status", "options": []},
+        })
+        import time as _t
+        for _ in range(100):
+            if any(c[0] == "edit" for c in calls):
+                break
+            _t.sleep(0.02)
+        self.assertEqual(calls[0][0], "ack")
+        self.assertEqual(calls[0][1][2]["type"], 5, "must be acknowledged as deferred")
+        self.assertIn(("edit", "app-123", "tok"), calls)
 
 
 class TestBotCommands(unittest.TestCase):
