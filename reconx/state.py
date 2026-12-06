@@ -46,8 +46,14 @@ class Engagement:
         for sub in ("artifacts", "logs", "screenshots", "reports"):
             (root / sub).mkdir(exist_ok=True)
         sc = scope_mod.Scope.from_domain(dom)
-        for entry in extra_scope or []:
-            sc.add(entry)
+        # Extras arrive as a pasted list ("*.a.com, *.b.com", a CIDR, a subdomain). Each
+        # wildcard must add both the apex and *.<apex>, else the second wildcard covered
+        # only its own apex and every subdomain of it was dropped as out of scope.
+        accepted, _rejected = scope_mod.parse_many(list(extra_scope or []))
+        for kind, host in accepted:
+            for entry in ([host] if kind == "cidr" else
+                          [host, f"*.{host}"] if kind == "wildcard" else [host]):
+                sc.add(entry)
         eng = cls(root=root, domain=dom, name=slugify(name), scope=sc,
                   meta={"phases": {}, "profile": None, "active": False, "notes": [],
                         "owner": (owner or "local").lower(), "ports": ports})

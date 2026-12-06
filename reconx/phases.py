@@ -23,6 +23,7 @@ from pathlib import Path
 
 from . import registry, wordlists
 from . import plan as plan_mod
+from . import sanitize as sanitize_mod
 from . import attacktools as attack_set
 from .governor import Governor
 from .runner import RunCancelled
@@ -260,6 +261,87 @@ class Ctx:
             self.note(f"no {kind} wordlist found — phase degraded (see `reconx wordlists`)")
         return path
 
+    def wildcards(self) -> list[str]:
+        """The project's wildcard domains, in the order they were added.
+
+        A project may cover several (`*.acme.com`, `*.upstream.io`). Tools that take a
+        single ``-d`` are run once per wildcard, in this order, rather than being pointed
+        at one of them and silently ignoring the rest.
+        """
+        out: list[str] = []
+        for entry in self.scope.entries:
+            text = entry.strip().lower()
+            if text.startswith("*.") and text[2:] not in out:
+                out.append(text[2:])
+        if not out and self.domain:
+            out.append(self.domain)
+        return out
+
+    def tool_input(self, source: str, kind: str, name: str = ".tool_in.txt") -> Path:
+        """Sanitise an artifact into a shape the next tool can actually read.
+
+        ``kind``: ``dns`` (hostnames), ``urls`` (absolute URLs), ``http`` (URLs or
+        host:port), ``base`` (scheme+host+port only). An empty result is written as an
+        empty file, so the caller can skip the tool instead of feeding it garbage.
+        """
+        lines = read_lines(self.path(source))
+        if kind == "dns":
+            clean = sanitize_mod.dns_hosts(lines)
+        elif kind == "urls":
+            clean = sanitize_mod.urls(lines)
+        elif kind == "base":
+            clean = sanitize_mod.base_urls(lines)
+        else:
+            clean = sanitize_mod.http_targets(lines)
+        if len(clean) != len(lines):
+            self.note(f"{source}: normalised {len(lines)} line(s) to {len(clean)} "
+                      f"usable {kind} entr{'y' if len(clean) == 1 else 'ies'}")
+        write_lines(self.path(name), clean)
+        return self.path(name)
+
+    def run_per_wildcard(self, make_argv, out: str, *, timeout: int,
+                         label: str = "", stdin_from: str | None = None,
+                         kind: str = "dns") -> list:
+        """Run one tool once per wildcard, appending, before moving to the next tool.
+
+        ``subfinder -d acme.com`` runs to completion, then ``subfinder -d upstream.io``;
+        nothing else starts in between. Pointed at a project with two wildcards, the old
+        code used the first one and quietly ignored the rest.
+        """
+
+        results = []
+        domains = self.wildcards()
+        for number, domain in enumerate(domains):
+            argv = make_argv(domain)
+            if not argv:
+                break
+            stdin_path = None
+            if stdin_from:
+                lines = read_lines(self.path(stdin_from))
+                if kind == "urls":
+                    candidates = sanitize_mod.urls(lines)
+                    wanted = [u for u in candidates
+                              if sanitize_mod.host_of(u).endswith(domain)]
+                else:
+                    candidates = sanitize_mod.dns_hosts(lines)
+                    wanted = [h for h in candidates if h == domain or h.endswith("." + domain)]
+                if not wanted:
+                    self.note(f"{label or os.path.basename(str(argv[0]))}: no input for "
+                              f"{domain}")
+                    continue
+                write_lines(self.path(".wc_in.txt"), wanted)
+                stdin_path = self.path(".wc_in.txt")
+            result = self.run(argv, out, timeout=timeout, append=number > 0,
+                              stdin_path=stdin_path)
+            results.append(result)
+            if getattr(result, "state", "") == "skipped":
+                break                      # no budget left: do not ask the next wildcard
+            if len(domains) > 1:
+                self.note(f"{label or os.path.basename(str(argv[0]))}: {domain} → "
+                          f"{getattr(result, 'lines', 0)} line(s)")
+        self.path(".wc_in.txt").unlink(missing_ok=True)
+        return results
+
     def probe_targets(self, hosts: list[str]) -> list[str]:
         """Hosts as an HTTP prober should receive them, with the target's ports kept.
 
@@ -491,64 +573,74 @@ def phase1_passive(ctx: Ctx) -> dict:
     produced: list[str] = []
     used: list[str] = []
 
+    # One tool at a time, and inside it one wildcard at a time: acme.com fully, then
+    # upstream.io, then move on. A project with several wildcards used to scan only the
+    # first, so half its surface never appeared in the results.
     if ctx.on("subfinder"):
-        ctx.run(["subfinder", "-d", dom, "-all", "-recursive", "-silent"],
-                "subs_subfinder.txt", timeout=420,
-                fallback=[{"argv": ["assetfinder", "--subs-only", dom], "timeout": 180}])
+        ctx.run_per_wildcard(
+            lambda d: ["subfinder", "-d", d, "-all", "-recursive", "-silent"],
+            "subs_subfinder.txt", timeout=420, label="subfinder")
         produced.append("subs_subfinder.txt"); used.append("subfinder")
     else:
         ctx.note("subfinder missing — passive coverage relies on crt.sh only")
 
     if ctx.on("assetfinder"):
-        ctx.run(["assetfinder", "--subs-only", dom], "subs_assetfinder.txt", timeout=180)
+        ctx.run_per_wildcard(lambda d: ["assetfinder", "--subs-only", d],
+                             "subs_assetfinder.txt", timeout=180, label="assetfinder")
         produced.append("subs_assetfinder.txt"); used.append("assetfinder")
 
     # Certificate transparency: always possible with curl, no API key.
     # Certificate transparency without a key. crt.sh is the primary but it 502s for
     # minutes at a time (a 94 s wait for a 502), so every source is tried over HTTPS
     # with a short timeout and the phase moves on instead of stalling the round.
-    ct_sources = () if not ctx.on("crt.sh") else (
-        ("crt.sh", f"https://crt.sh/?q=%25.{dom}&output=json",
-         lambda data: _ct_from_crtsh(data, dom)),
-        ("crt.sh(identity)", f"https://crt.sh/?identity=%25.{dom}&output=json",
-         lambda data: _ct_from_crtsh(data, dom)),
-        ("certspotter", f"https://api.certspotter.com/v1/issuances?domain={dom}"
-                        "&include_subdomains=true&expand=dns_names",
-         lambda data: {n.strip().lower().lstrip("*.")
-                       for row in json.loads(data)
-                       for n in (row.get("dns_names") or [])
-                       if n.strip().lower().lstrip("*.").endswith(dom)}),
-        ("otx", f"https://otx.alienvault.com/api/v1/indicators/domain/{dom}/passive_dns",
-         lambda data: {row.get("hostname", "").strip().lower()
-                       for row in (json.loads(data).get("passive_dns") or [])
-                       if row.get("hostname", "").strip().lower().endswith(dom)}),
-        ("hackertarget", f"https://api.hackertarget.com/hostsearch/?q={dom}",
-         lambda data: {line.split(",")[0].strip().lower()
-                       for line in data.splitlines()
-                       if "," in line and line.split(",")[0].strip().lower().endswith(dom)}),
-    )
+    # Certificate transparency, one wildcard at a time: crt.sh is the primary but it 502s
+    # for minutes at a stretch (a 94 s wait for a 502), so every source is tried over HTTPS
+    # with a short timeout and the phase moves on instead of stalling the round.
     hosts: set[str] = set()
     ct_source = ""
     ct_errors: list[str] = []
-    for name, url, parse in ct_sources:
-        if not url.lower().startswith("https://"):
-            continue
-        res = ctx.run(["curl", "-fsSL", "--max-time", "25", "--retry", "1",
-                       "--retry-delay", "1", url], "subs_crtsh_raw.json", timeout=40)
-        raw = ctx.path("subs_crtsh_raw.json")
-        if not raw.exists() or not raw.stat().st_size:
-            ct_errors.append(f"{name}: {getattr(res, 'state', 'failed')}")
-            continue
-        try:
-            found = parse(raw.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, AttributeError, TypeError):
-            ct_errors.append(f"{name}: non-JSON reply (rate limited or blocked)")
-            continue
-        if found:
-            hosts |= found
-            ct_source = name
-            break
-        ct_errors.append(f"{name}: no matching hosts")
+    if ctx.on("crt.sh"):
+        for wc in ctx.wildcards():
+            ct_sources = (
+                ("crt.sh", f"https://crt.sh/?q=%25.{wc}&output=json",
+                 lambda data, d=wc: _ct_from_crtsh(data, d)),
+                ("crt.sh(identity)", f"https://crt.sh/?identity=%25.{wc}&output=json",
+                 lambda data, d=wc: _ct_from_crtsh(data, d)),
+                ("certspotter", f"https://api.certspotter.com/v1/issuances?domain={wc}"
+                                "&include_subdomains=true&expand=dns_names",
+                 lambda data, d=wc: {n.strip().lower().lstrip("*.")
+                                     for row in json.loads(data)
+                                     for n in (row.get("dns_names") or [])
+                                     if n.strip().lower().lstrip("*.").endswith(d)}),
+                ("otx", f"https://otx.alienvault.com/api/v1/indicators/domain/{wc}/passive_dns",
+                 lambda data, d=wc: {row.get("hostname", "").strip().lower()
+                                     for row in (json.loads(data).get("passive_dns") or [])
+                                     if row.get("hostname", "").strip().lower().endswith(d)}),
+                ("hackertarget", f"https://api.hackertarget.com/hostsearch/?q={wc}",
+                 lambda data, d=wc: {line.split(",")[0].strip().lower()
+                                     for line in data.splitlines()
+                                     if "," in line
+                                     and line.split(",")[0].strip().lower().endswith(d)}),
+            )
+            for name, url, parse in ct_sources:
+                if not url.lower().startswith("https://"):
+                    continue
+                res = ctx.run(["curl", "-fsSL", "--max-time", "25", "--retry", "1",
+                               "--retry-delay", "1", url], "subs_crtsh_raw.json", timeout=40)
+                raw = ctx.path("subs_crtsh_raw.json")
+                if not raw.exists() or not raw.stat().st_size:
+                    ct_errors.append(f"{name} ({wc}): {getattr(res, 'state', 'failed')}")
+                    continue
+                try:
+                    found = parse(raw.read_text(encoding="utf-8", errors="replace"))
+                except (json.JSONDecodeError, AttributeError, TypeError):
+                    ct_errors.append(f"{name} ({wc}): non-JSON reply (rate limited or blocked)")
+                    continue
+                if found:
+                    hosts |= found
+                    ct_source = name if ct_source in ("", name) else "mixed"
+                    break
+                ct_errors.append(f"{name} ({wc}): no matching hosts")
     if ct_source:
         ctx.note(f"certificate transparency: {len(hosts)} hosts from {ct_source}")
     elif ct_errors and not ctx.dry_run:
@@ -561,14 +653,17 @@ def phase1_passive(ctx: Ctx) -> dict:
     if ctx.on("chaos"):
         # no key check up front: chaos fails on its own and the failure is reported,
         # which is the difference between "skipped" and "tried and needs a key"
-        res = ctx.run(["chaos", "-d", dom, "-silent"], "subs_chaos.txt", timeout=180)
+        results = ctx.run_per_wildcard(lambda d: ["chaos", "-d", d, "-silent"],
+                                       "subs_chaos.txt", timeout=180, label="chaos")
+        res = results[0] if results else None
         produced.append("subs_chaos.txt"); used.append("chaos")
         if getattr(res, "state", "") in ("failed", "needs-key", "empty"):
             ctx.note("chaos produced nothing — it needs PDCP_API_KEY "
                      "(Settings → API keys); the other sources still cover this round")
 
     if ctx.on("findomain"):
-        ctx.run(["findomain", "-t", dom, "-q"], "subs_findomain.txt", timeout=300)
+        ctx.run_per_wildcard(lambda d: ["findomain", "-t", d, "-q"],
+                             "subs_findomain.txt", timeout=300, label="findomain")
         produced.append("subs_findomain.txt"); used.append("findomain")
 
     if ctx.on("github-subdomains"):
@@ -583,9 +678,10 @@ def phase1_passive(ctx: Ctx) -> dict:
                      "(Settings → API keys) to search code")
 
     if ctx.on("amass"):
-        # amass is slow but it is part of the round: bounded, always attempted
-        ctx.run(["amass", "enum", "-d", dom, "-silent", "-timeout", "10"],
-                "subs_amass.txt", timeout=900)
+        # amass is slow but it is part of the round: bounded, and once per wildcard
+        ctx.run_per_wildcard(lambda d: ["amass", "enum", "-d", d, "-silent",
+                                        "-timeout", "10"],
+                             "subs_amass.txt", timeout=600, label="amass")
         produced.append("subs_amass.txt"); used.append("amass")
 
     total = ctx.merge(produced, "subs_passive.txt")
@@ -611,9 +707,10 @@ def phase2_active(ctx: Ctx) -> dict:
 
     resolvers = wordlists.resolvers_file() or wordlists.seed_resolvers()
     if ctx.on("puredns") and ctx.on("massdns") and resolvers:
-        ctx.run(["puredns", "bruteforce", str(wl), dom, "-r", str(resolvers), "-q",
-                 "--rate-limit", str(prof.httpx_threads * 30)],
-                "subs_puredns.txt", timeout=1800)
+        ctx.run_per_wildcard(
+            lambda d: ["puredns", "bruteforce", str(wl), d, "-r", str(resolvers), "-q",
+                       "--rate-limit", str(prof.httpx_threads * 30)],
+            "subs_puredns.txt", timeout=1800, label="puredns")
         ctx.attempted.append("massdns")   # puredns shells out to massdns
         produced.append("subs_puredns.txt"); used.append("puredns")
     elif ctx.on("dnsx"):
@@ -899,8 +996,13 @@ def phase5_alive(ctx: Ctx) -> dict:
         return {"count": 0, "artifacts": produced, "tools": [],
                 "notes": ["no hosts to probe — run phase 1 first"] + list(ctx.notes)}
 
+    # httpx probes both schemes itself: hand it host[:port], never a wildcard or a path
+    # httpx probes both schemes itself: give it host[:port], never a wildcard or a path.
+    # The project's own ports are carried in (see probe_targets), so an IP:PORT target is
+    # probed on its port instead of 80/443.
     targets = ctx.probe_targets(all_hosts[: ctx.caps["httpx_hosts"]])
-    write_lines(ctx.path(".httpx_in.txt"), targets)
+    write_lines(ctx.path(".httpx_in.txt"),
+                sanitize_mod.http_targets(targets)[: ctx.caps["httpx_hosts"]])
     if ctx.on("httpx"):
         ctx.run(["httpx", "-silent", "-status-code", "-content-length", "-web-server",
                  "-title", "-tech-detect", "-follow-redirects",
@@ -922,7 +1024,7 @@ def phase5_alive(ctx: Ctx) -> dict:
 
     alive = read_lines(ctx.path("alive.txt"))
     if alive and ctx.on("whatweb"):
-        sample = alive[: ctx.caps["whatweb_hosts"]]
+        sample = sanitize_mod.urls(alive)[: ctx.caps["whatweb_hosts"]]
         write_lines(ctx.path(".whatweb_in.txt"), sample)
         ctx.run(["whatweb", "-i", str(ctx.path(".whatweb_in.txt")), "-a", "3",
                  "-t", str(prof.ffuf_threads), "--log-brief", str(ctx.path("whatweb.txt"))],
@@ -1080,7 +1182,9 @@ def phase7_urls(ctx: Ctx) -> dict:
         ctx.run(["gauplus", "-t", str(prof.httpx_threads)],
                 "urls_gauplus.txt", stdin_path=hosts_in, timeout=600)
         produced.append("urls_gauplus.txt"); used.append("gauplus")
-    crawl_targets = alive[: ctx.caps["crawl_hosts"]]
+    # Crawlers want absolute URLs: handed bare hostnames, hakrawler answered
+    # "Error parsing URL: Input must be a valid absolute URL" and returned nothing.
+    crawl_targets = sanitize_mod.urls(alive)[: ctx.caps["crawl_hosts"]]
     if ctx.on("katana") and crawl_targets:
         write_lines(ctx.path(".katana_in.txt"), crawl_targets)
         # 13.7M lines came out of one katana call: no rate limit, no response-size cap,
@@ -1096,7 +1200,7 @@ def phase7_urls(ctx: Ctx) -> dict:
         ctx.path(".katana_in.txt").unlink(missing_ok=True)
         produced.append("urls_katana.txt"); used.append("katana")
     if ctx.on("gospider"):
-        write_lines(ctx.path(".gs_in.txt"), alive[: ctx.caps["crawl_hosts"]])
+        write_lines(ctx.path(".gs_in.txt"), crawl_targets)
         ctx.run(["gospider", "-S", str(ctx.path(".gs_in.txt")), "-t", "10",
                  "-d", str(prof.katana_depth), "--js", "--sitemap", "--robots",
                  "-q", "-o", str(ctx.artifacts / ".gospider")], None, timeout=1800)
@@ -1112,8 +1216,13 @@ def phase7_urls(ctx: Ctx) -> dict:
         if out:
             produced.append("urls_gospider.txt"); used.append("gospider")
     if ctx.on("hakrawler"):
+        # hakrawler reads URLs on stdin ("Input must be a valid absolute URL"); it used to
+        # get bare hostnames and return nothing at all.
+        write_lines(ctx.path(".hk_in.txt"),
+                    sanitize_mod.urls(alive)[: ctx.caps["crawl_hosts"]])
         ctx.run(["hakrawler", "-subs", "-u", "-insecure"], "urls_hakrawler.txt",
-                stdin_path=hosts_in, timeout=600)
+                stdin_path=ctx.path(".hk_in.txt"), timeout=600)
+        ctx.path(".hk_in.txt").unlink(missing_ok=True)
         produced.append("urls_hakrawler.txt"); used.append("hakrawler")
     hosts_in.unlink(missing_ok=True)
 
@@ -1274,7 +1383,11 @@ def phase8_js(ctx: Ctx) -> dict:
     js_in = ctx.path("js_files.txt")
 
     if ctx.on("subjs"):
-        ctx.run(["subjs"], "js_subjs.txt", stdin_path=js_in, timeout=900)
+        # subjs wants pages to scan for script tags — the live hosts, as URLs
+        pages = sanitize_mod.urls(ctx.hosts("alive.txt") or ctx.hosts("subs_all.txt"))
+        write_lines(ctx.path(".subjs_in.txt"), pages)
+        ctx.run(["subjs"], "js_subjs.txt", stdin_path=ctx.path(".subjs_in.txt"), timeout=900)
+        ctx.path(".subjs_in.txt").unlink(missing_ok=True)
         extra = read_lines(ctx.path("js_subjs.txt"))
         if extra:
             merged = sorted(set(js_urls) | set(extra))
@@ -1492,7 +1605,7 @@ def phase9_dirs(ctx: Ctx) -> dict:
                  f"{CAPS_DEEP['dir_hosts']}) or --max-dir-hosts {len(alive)}")
 
     if ctx.on("feroxbuster"):
-        write_lines(ctx.path(".fe_in.txt"), targets)
+        write_lines(ctx.path(".fe_in.txt"), sanitize_mod.base_urls(targets))
         # --silent keeps stdout to discovered URLs only. Using --output instead
         # wrote feroxbuster's config banner + status-decorated lines into the
         # artifact, and phase 9 then counted 4,629 "directories" that were a
@@ -1736,7 +1849,7 @@ def phase12_vuln(ctx: Ctx) -> dict:
         return {"count": 0, "artifacts": [], "tools": [],
                 "notes": ["no live hosts to scan"]}
 
-    targets = hosts[: ctx.caps["nuclei_hosts"]]
+    targets = sanitize_mod.urls(hosts)[: ctx.caps["nuclei_hosts"]]
     write_lines(ctx.path(".nuclei_in.txt"), targets)
     if ctx.on("nuclei"):
         # The arithmetic nobody did: 14,213 templates, 4,798 of them CVEs, at -rl 50 and
@@ -2077,6 +2190,9 @@ def run_phase(ctx: Ctx, number: int) -> dict:
     # whole run, so phase 3's asnmap remark appeared on phase 4's card
     ctx.notes.clear()
     ctx.attempted.clear()
+    # ...and so does the time budget. It was set once per run, so a long phase 1 starved
+    # every phase after it with "phase time budget spent" before a single tool started.
+    ctx.started = time.time()
     ctx.eng.set_phase(number, "running")
     t0 = time.time()
     try:

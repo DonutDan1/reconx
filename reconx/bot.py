@@ -47,8 +47,9 @@ COMMANDS = [
                  {"name": "lines", "description": "how many lines to show (default 15)",
                   "type": 4, "required": False}]},
     {"name": "scope", "description": "Show or extend the current project's scope",
-     "options": [{"name": "add", "description": "entry to add, e.g. *.acme.io", "type": 3,
-                  "required": False}]},
+     "options": [{"name": "add",
+                  "description": "entries to add, e.g. *.acme.io, *.other.tld 10.0.0.0/24",
+                  "type": 3, "required": False}]},
 ]
 
 
@@ -164,12 +165,19 @@ class Bot:
         if not eng:
             return {"content": "No project yet — use `/hunt` first."}
         if entry:
-            try:
-                eng.scope.add(entry)
-                eng.save_scope()
-            except Exception as exc:                     # noqa: BLE001
-                return {"content": f"❌ {exc}"}
-            return {"content": f"✓ scope now: {eng.scope.summary()}"}
+            from . import scope as scope_mod
+
+            accepted, rejected = scope_mod.parse_many(entry)
+            if not accepted:
+                return {"content": "❌ nothing usable in that list"
+                        + (f" (ignored: {', '.join(rejected[:4])})" if rejected else "")}
+            added: list[str] = []
+            for kind, host in accepted:
+                added += eng.scope.add_entry(kind, host)
+            eng.save_scope()
+            ignored = f" · ignored {', '.join(rejected)}" if rejected else ""
+            return {"content": f"✓ added {len(added)} entr{'y' if len(added) == 1 else 'ies'}"
+                               f"{ignored} — scope: {eng.scope.summary()}"}
         return {"content": f"scope: `{eng.scope.summary()}`"}
 
     # ------------------------------------------------------------------ the run

@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -23,6 +24,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from . import __version__, engine, phases as phases_mod, report as report_mod, registry
+from . import scope as scope_mod
 from . import explain as explain_mod
 from . import catalog as catalog_mod
 from . import shots as shots_mod
@@ -483,6 +485,7 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 .phase .tchip.st-done{color:#8ee7b8;border-color:#1c4a3a}
 .phase .tchip.st-fail{color:#fca5a5;border-color:#7f2a30;background:#2e1414}
 .phase .tchip.st-skip{color:#fde68a;border-color:#5c4718}
+.st-off{color:#b9a26a;border-color:#5c4718;background:#241d10}
 .phase .fails{margin:9px 0 0;padding:8px 9px;background:#1a1214;border:1px solid #3a2024;border-radius:7px}
 .phase .fails-hd{font:500 10px/1 var(--mono);letter-spacing:.6px;text-transform:uppercase;color:#fca5a5;margin-bottom:6px}
 .phase .fail-row{display:flex;gap:8px;font:11px/1.5 var(--mono);color:var(--muted)}
@@ -990,13 +993,17 @@ details.acc.card > *:not(summary){margin-top:10px}
             <option value="subdomain">Specific subdomain — api.example.com</option>
             <option value="cidr">IP range — 203.0.113.0/24</option>
           </select>
-          <input type="text" id="scopeValue" placeholder="example.com" style="flex:1;min-width:220px">
+          <input type="text" id="scopeValue"
+                 placeholder="example.com, *.other.io, 203.0.113.0/24"
+                 style="flex:1;min-width:220px">
           <button type="submit" class="primary">Add to scope</button>
           <a href="#" class="small" style="color:var(--muted);align-self:center"
              onclick="showView('projects');return false">New project →</a>
         </form>
         <div class="small" id="scopeHint" style="margin-top:10px">
-          Scope gates every phase — out-of-scope hosts are dropped before another tool sees them.
+          Scope gates every phase — out-of-scope hosts are dropped before another tool sees
+          them. Paste a list: commas, semicolons or spaces all separate entries, and several
+          wildcards at once are fine.
         </div>
         <label class="small" id="openRegWrap" style="display:none;margin-top:10px;cursor:pointer">
           <input type="checkbox" id="openReg" style="width:auto;margin-right:6px">
@@ -1171,14 +1178,16 @@ details.acc.card > *:not(summary){margin-top:10px}
 
       <form class="card" id="projForm" style="display:none;margin-bottom:16px">
         <div class="grid2">
-          <div class="field"><label for="npDomain">Target domain</label>
-            <input id="npDomain" placeholder="example.com" autocomplete="off">
-            <div class="hintline">creates a wildcard project: example.com + *.example.com</div></div>
+          <div class="field"><label for="npDomain">Target domain(s)</label>
+            <input id="npDomain" placeholder="example.com, *.other.io" autocomplete="off">
+            <div class="hintline">one or many, comma separated — each wildcard adds
+              domain + *.domain; the first is the project name</div></div>
           <div class="field"><label for="npName">Label (optional)</label>
             <input id="npName" placeholder="client-a" autocomplete="off"></div>
           <div class="field"><label for="npScope">Extra scope (optional)</label>
             <input id="npScope" placeholder="api.example.com, 203.0.113.0/24" autocomplete="off">
-            <div class="hintline">comma separated — subdomains and CIDR ranges</div></div>
+            <div class="hintline">subdomains, more wildcards and CIDR ranges — comma or
+              space separated</div></div>
         </div>
         <div class="row" style="margin-top:14px">
           <button class="primary" type="submit">Create project</button>
@@ -1577,7 +1586,7 @@ function wfIsRunning(key){
 // stands right now. "running" wins over a stale stored state.
 const TOOL_STATE_LABEL={ok:'done',empty:'done (empty)',failed:'failed',timeout:'timeout',
   killed:'killed',skipped:'skipped',stopped:'stopped',nofetch:'not fetchable',
-  window:'time box reached',capped:'output cap',
+  window:'time box reached',capped:'output cap','off-in-plan':'off in plan',
   'needs-key':'needs API key',pending:'pending',missing:'not installed'};
 function toolStatePill(t){
   const running=wfIsRunning(t.key);
@@ -1588,7 +1597,7 @@ function toolStatePill(t){
     'killed':'st-fail','not fetchable':'st-fail','skipped':'st-skip','stopped':'st-skip',
     // a time box or an output cap is not a failure: the tool stopped on purpose and the
     // phase kept what it produced
-    'time box reached':'st-done','output cap':'st-done',
+    'time box reached':'st-done','output cap':'st-done','off in plan':'st-off',
     'needs API key':'st-skip','running':'st-run','pending':'st-idle',
     'not installed':'st-miss'}[label]||'st-idle';
   return '<span class="tstate '+cls+'">'+wfEsc(label)+'</span>';
@@ -2745,8 +2754,10 @@ $('#scopeForm').onsubmit=async e=>{
       body:JSON.stringify({eng:state.eng,value,kind})});
     if(!d.ok){toast(d.message||'failed');return}
     $('#scopeValue').value='';
-    toast(d.added.length?'Added '+d.added.join(', ')
-      :('Already covered by '+(d.covered_by||'existing scope')));
+    const ignored=(d.rejected||[]).length?` · ignored ${d.rejected.join(', ')}`:'';
+    toast(d.added.length?`Added ${d.added.length} entr${d.added.length===1?'y':'ies'}`
+      +(d.added.length<=3?': '+d.added.join(', '):'')+ignored
+      :('Already covered by '+(d.covered_by||'existing scope')+ignored));
     loadScope(); refresh(false);
   }catch(ex){toast(String(ex.message||ex))}
 };
@@ -2858,8 +2869,9 @@ $('#npCancel').onclick=()=>{$('#projForm').style.display='none';};
 $('#projForm').onsubmit=async e=>{
   e.preventDefault();
   const domain=$('#npDomain').value.trim();
-  if(!domain){toast('Enter a domain');return}
-  const scope=$('#npScope').value.split(',').map(x=>x.trim()).filter(Boolean);
+  if(!domain){toast('Enter a domain or a list of them');return}
+  const split=v=>v.split(/[,;\s]+/).map(x=>x.trim()).filter(Boolean);
+  const scope=split($('#npScope').value);
   $('#npHint').textContent='creating…';
   try{
     const d=await api('/api/engagement',{method:'POST',headers:{'content-type':'application/json'},
@@ -3357,39 +3369,14 @@ f.addEventListener('submit',async e=>{{
 </script></body></html>"""
 
 
+def classify_many(text) -> tuple[list[tuple[str, str]], list[str]]:
+    """Parse a pasted list of entries — the real implementation lives in scope.py."""
+    return scope_mod.parse_many(text)
+
+
 def classify_scope(value: str) -> tuple[str, str]:
-    """Classify a user-entered scope entry.
-
-    Returns (kind, normalised_value) where kind is one of:
-      wildcard  - an apex domain; the caller adds both apex and *.apex
-      subdomain - a specific host
-      cidr      - an IP range
-    """
-    raw = (value or "").strip()
-    if not raw:
-        raise ValueError("enter a domain, a subdomain or a CIDR range")
-    if "/" in raw and "://" not in raw:
-        import ipaddress
-
-        try:
-            net = ipaddress.ip_network(raw, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"{raw!r} is not a valid CIDR range") from exc
-        return "cidr", str(net)
-    host = normalise(raw)
-    if not host or " " in host:
-        raise ValueError("that does not look like a domain")
-    if host.replace(".", "").isdigit():
-        raise ValueError("use a CIDR range for IP scope, e.g. 203.0.113.0/24")
-    if "." not in host or not host.split(".")[-1].isalpha():
-        raise ValueError("need a dotted domain, e.g. example.com or api.example.com")
-    if any(len(label) > 63 for label in host.split(".")):
-        raise ValueError("domain label too long")
-    # an apex has two labels; anything deeper is treated as a specific host
-    labels = [l for l in host.split(".") if l]
-    is_apex = len(labels) == 2 or (labels[-2] in {"co", "com", "org", "net", "ac", "gov"}
-                                   and len(labels) == 3)
-    return ("wildcard" if is_apex else "subdomain"), host
+    """Classify one scope entry: ('wildcard'|'subdomain'|'cidr', normalised)."""
+    return scope_mod.classify(value)
 
 
 COUNT_KEYS = {
@@ -4358,27 +4345,32 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------- scope helpers
     def _handle_new_engagement(self, body: dict, user: dict) -> None:
+        """Create a project from one target or a pasted list of them.
+
+        ``*.a.com, *.b.com 10.0.0.0/24`` used to be rejected as one malformed domain. Now
+        the first domain becomes the project's own domain and everything else becomes
+        scope, so a bug-bounty programme with several wildcards is one project.
+        """
         raw = str(body.get("domain", "")).strip()
-        try:
-            kind, host = classify_scope(raw)
-        except ValueError as exc:
-            return self._json({"ok": False, "message": str(exc)}, 400)
-        if kind == "cidr":
+        accepted, rejected = classify_many(raw)
+        scope_raw = body.get("scope") or []
+        if isinstance(scope_raw, str):
+            scope_raw = [scope_raw]
+        scope_accepted, scope_rejected = classify_many(list(scope_raw) if
+                                                       isinstance(scope_raw, (list, tuple))
+                                                       else [scope_raw])
+        rejected += scope_rejected
+        accepted += [e for e in scope_accepted if e not in accepted]
+
+        domains = [(k, h) for k, h in accepted if k != "cidr"]
+        if not domains:
             return self._json({"ok": False,
-                               "message": "start the engagement with a domain, then add the CIDR"}, 400)
-        extras, rejected = [], []
-        raw_scope = body.get("scope") or []
-        if isinstance(raw_scope, str):
-            raw_scope = [part.strip() for part in raw_scope.replace(",", "\n").splitlines()]
-        for item in raw_scope:
-            item = str(item).strip()
-            if not item:
-                continue
-            try:
-                extra_kind, extra_host = classify_scope(item)
-                extras.append(extra_host if extra_kind != "cidr" else extra_host)
-            except ValueError:
-                rejected.append(item)
+                               "message": "start the engagement with a domain or wildcard "
+                                          "(a CIDR is scope, not a project)"}, 400)
+        kind, host = domains[0]
+        # keep the wildcard marker for the same reason the CLI does
+        extras = [(f"*.{h}" if k == "wildcard" else h)
+                  for k, h in accepted if (k, h) != (kind, host)]
         try:
             eng = Engagement.create(host, self.base, body.get("name") or None, extras,
                                     owner=user.get("owner") or user["username"])
@@ -4442,35 +4434,30 @@ class Handler(BaseHTTPRequestHandler):
         eng = _selected_eng(self.base, body.get("eng"), owner=user.get("owner") or user["username"])
         if not eng:
             return self._json({"ok": False, "message": "unknown engagement"}, 404)
-        try:
-            kind, host = classify_scope(str(body.get("value", "")))
-        except ValueError as exc:
-            return self._json({"ok": False, "message": str(exc)}, 400)
+        raw = body.get("values") or body.get("value") or ""
+        accepted, rejected = classify_many(raw)
+        if not accepted:
+            return self._json({"ok": False,
+                               "message": "nothing usable in that list"
+                               + (f" (rejected: {', '.join(rejected[:4])})" if rejected else "")},
+                              400)
         added: list[str] = []
-        if kind == "cidr":
-            if not eng.scope.allows(host):
-                eng.scope.add(host)
-                added.append(host)
-        elif kind == "wildcard":
-            for entry in (host, f"*.{host}"):
-                if not eng.scope.allows(entry):
-                    eng.scope.add(entry)
-                    added.append(entry)
-        else:
-            if not eng.scope.allows(host):
-                eng.scope.add(host)
-                added.append(host)
+        for kind, host in accepted:
+            added += eng.scope.add_entry(kind, host)
         eng.save_scope()
         covered_by = ""
         if not added:
+            first = accepted[0][1]
             for existing in eng.scope.as_list():
-                if existing.startswith("*.") and host.endswith(existing[2:]):
+                if existing.startswith("*.") and first.endswith(existing[2:]):
                     covered_by = existing
                     break
             covered_by = covered_by or "an existing entry"
         self.auth.audit("scope_add", user["username"], self._client_ip(),
-                        eng=eng.name, kind=kind, entry=host, added=added)
+                        eng=eng.name, entries=[h for _, h in accepted],
+                        added=added, rejected=rejected)
         return self._json({"ok": True, "added": added, "covered_by": covered_by,
+                           "rejected": rejected, "count": len(accepted),
                            "entries": eng.scope.as_list(), "eng": eng.name})
 
     def _handle_scope_remove(self, body: dict, user: dict) -> None:

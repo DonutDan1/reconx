@@ -5,7 +5,7 @@ declared fallback, every child process niced and memory-capped, and a local
 dashboard for browsing results and launching phases.
 """
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 __all__ = ["__version__"]
 
 

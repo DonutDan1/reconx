@@ -130,14 +130,28 @@ def phase_plan(phase: int | None) -> dict:
 
 
 def allows(key: str, phase: int | None = None) -> bool:
-    """Is this tool switched on for this phase? Unknown phases allow everything."""
+    """Is this tool switched on for this phase?
+
+    A saved plan only knows the tools that existed when it was saved. A tool added to the
+    phase afterwards used to be treated as switched off, so it appeared in the round and
+    never ran — indistinguishable from a skip. A key the plan has never seen is therefore
+    allowed; an explicit ``disabled`` list (written by the current UI) always wins.
+    """
     if not phase:
         return True
     entry = load().get(str(phase))
     if not entry:
         return True
-    enabled = entry.get("enabled") or []
-    return key in enabled
+    disabled = entry.get("disabled")
+    if isinstance(disabled, list):
+        return key not in disabled
+    enabled = entry.get("enabled")
+    if not isinstance(enabled, list):
+        return True
+    if key in enabled:
+        return True
+    known_back_then = set(entry.get("order") or []) | set(enabled)
+    return key not in known_back_then
 
 
 def order_keys(phase: int | None, keys) -> list[str]:

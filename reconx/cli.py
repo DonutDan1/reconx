@@ -438,9 +438,30 @@ def cmd_install(args) -> int:
 
 # ------------------------------------------------------------------------ init
 def cmd_init(args) -> int:
+    """Create a project from one target or a list of them.
+
+    ``-d '*.a.com, *.b.com'`` (or repeated ``-d``) makes the first domain the project and
+    the rest scope, so several wildcards are one project rather than an error.
+    """
+    from . import scope as scope_mod
+
     base = _engagements_dir()
+    raw = args.domain if isinstance(args.domain, list) else [args.domain]
+    entries = list(raw) + list(args.scope or [])
+    accepted, rejected = scope_mod.parse_many(entries)
+    domains = [(k, h) for k, h in accepted if k != "cidr"]
+    if not domains:
+        _out("error: start with a domain or wildcard (a CIDR is scope, not a project)")
+        return 2
+    kind, host = domains[0]
+    # keep the wildcard marker: a bare host is classified as a single host downstream, so
+    # `*.third.example.org` would lose its `*.` on the way to the scope
+    extras = [(f"*.{h}" if k == "wildcard" else h)
+              for k, h in accepted if (k, h) != (kind, host)]
+    if rejected:
+        _out(f"ignored: {', '.join(rejected)}")
     try:
-        eng = Engagement.create(args.domain, base, args.name, args.scope or [],
+        eng = Engagement.create(host, base, args.name, extras,
                                 owner=getattr(args, "owner", "local"))
     except ValueError as exc:
         _out(f"error: {exc}")
@@ -453,12 +474,22 @@ def cmd_init(args) -> int:
 
 
 def cmd_scope(args) -> int:
+    from . import scope as scope_mod
+
     eng = _load_eng(args.eng)
     if args.add:
-        for entry in args.add:
-            eng.scope.add(entry)
+        accepted, rejected = scope_mod.parse_many(args.add)
+        if rejected:
+            _out(f"ignored: {', '.join(rejected)}")
+        if not accepted:
+            _out("nothing usable to add")
+            return 2
+        added = 0
+        for kind, host in accepted:
+            added += len(eng.scope.add_entry(kind, host))
         eng.save_scope()
-        _out(f"scope now: {eng.scope.summary()}")
+        _out(f"added {added} entr{'y' if added == 1 else 'ies'} — scope now: "
+             f"{eng.scope.summary()}")
         return 0
     _out(f"scope: {eng.scope.summary()}")
     for entry in eng.scope.as_list():
@@ -1143,7 +1174,8 @@ def build_parser() -> argparse.ArgumentParser:
     i.set_defaults(func=cmd_install)
 
     n = sub.add_parser("init", help="create an engagement")
-    n.add_argument("-d", "--domain", required=True)
+    n.add_argument("-d", "--domain", required=True, action="append",
+                   help="target domain/wildcard; repeat or use a comma-separated list")
     n.add_argument("--owner", default=os.environ.get("RECONX_OWNER", "local"),
                    help="account that owns it (default: $RECONX_OWNER or 'local')")
     n.add_argument("--name", default=None)

@@ -186,6 +186,17 @@ def run(
             failures = tool_failures(phase_tools["done"], phase_tools["warn"])
             states = {label: (info.get("state") or "done")
                       for label, info in phase_tools["done"].items()}
+            # A tool switched off in the plan never reaches the runner, so it used to show
+            # up as "pending" forever. Name it, so the round explains itself.
+            from . import plan as plan_mod, registry as registry_mod
+            for key in plan_mod.STEPS.get(int(event["phase"]), ()):
+                if key in states:
+                    continue
+                entry = registry_mod.get(key)
+                if entry is None or not entry.available:
+                    continue
+                if not plan_mod.allows(key, int(event["phase"])):
+                    states[key] = "off-in-plan"
             if failures or states:
                 eng.set_phase(int(event["phase"]), event.get("status") or "done",
                               tool_failures=failures,

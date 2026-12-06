@@ -146,3 +146,51 @@ attempted* rather than started and killed. Within that:
   buffer their output, so a hard kill loses everything they found
 
 The dashboard shows these as *time box reached* and *output cap*, not as failures.
+
+## Shapes between tools
+
+Every artifact is text, and each tool wants a different shape of it. A tool handed the
+wrong shape does not fail loudly — it returns nothing, which looks like "no results".
+
+- **names** (`dns_hosts`): bare hostnames, no scheme, no port, no path, wildcards reduced to
+  their apex — for subfinder, puredns, massdns, dnsx
+- **urls** (`urls`): absolute URLs — for crawlers (katana, gospider, hakrawler), subjs,
+  whatweb, nuclei
+- **http** (`http_targets`): `host[:port]` or a scheme+host URL without a path — for httpx
+- **base** (`base_urls`): scheme + host + port, never a path — for directory brute force
+
+`reconx/sanitize.py` implements those, and every tool input goes through one of them.
+It also strips CR, trailing punctuation from scraped text, comment lines and duplicates,
+because all of that used to travel from one artifact into the next tool's stdin. When a
+list changes shape the phase says so: `subs_all.txt: normalised 1,204 line(s) to 312 usable
+urls entries`.
+
+The log that prompted it: `hakrawler — Error parsing URL: Input must be a valid absolute
+URL`, because the crawl round handed bare hostnames to a tool that only reads URLs.
+
+## Several wildcards
+
+A project can cover several wildcards (`*.acme.com`, `*.upstream.io`). Tools that take a
+single `-d` are run **once per wildcard, in order, before the next tool starts**:
+
+```
+subfinder: acme.com → 507 line(s)
+subfinder: upstream.io → 910 line(s)
+assetfinder: acme.com → 23 line(s)
+assetfinder: upstream.io → 29 line(s)
+```
+
+Before this, such a project scanned only the first wildcard and the rest of the surface
+never appeared in any result. For `Ctx.run_per_wildcard` the input list is filtered per
+wildcard as well, so a crawler never receives a sibling domain's URLs.
+
+## A tool that shows up in the round but never runs
+
+Two causes, both now visible instead of silent:
+
+- **off in the plan** — the tool is unchecked in Settings → Plan. The phase reports it as
+  `off-in-plan` and the card says *off in plan*, rather than leaving it looking "pending"
+  forever. A tool added to a phase by a newer release is *on* by default: a saved plan only
+  knows the tools that existed when it was saved.
+- **no input / no budget** — the phase note says which one, by name
+  (`phase time budget spent — amass not attempted`).
