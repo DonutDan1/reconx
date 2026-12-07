@@ -6,17 +6,17 @@
 |---|---|---|---|
 | 1 | Passive subdomains | none | subfinder, assetfinder, certificate transparency (crt.sh → certspotter → OTX → hackertarget), chaos, findomain, github-subdomains (amass with `--deep`) |
 | 2 | Active enum & bruteforce | `--active` | puredns+massdns (dnsx), gotator, ffuf |
-| 3 | Infrastructure mapping | none | asnmap, whois/radb, mapcidr/prips, dnsx -ptr, tldbrute |
-| 4 | WAF bypass & origin IP | none | favirecon (httpx -favicon), analyticsrelationships, cdncheck |
-| 5 | Merge, resolve, alive | in-scope HTTP | httpx, whatweb, gowitness (eyewitness) |
-| 6 | Virtual hosts | `--active` | ffuf `Host: FUZZ`, hosthunter |
-| 7 | URLs & endpoints | in-scope HTTP | waybackurls, gau, gauplus, katana, gospider, hakrawler, arjun |
-| 8 | JavaScript & secrets | in-scope HTTP | subjs, jsluice, jsleak, mantra, js-recon, gitleaks, trufflehog, source maps, regex sweep |
-| 9 | Directories & sensitive files | `--active` | feroxbuster (ffuf), bfac, roboxtractor, github-endpoints |
-| 10 | GitHub & source intel | none | gitdorker, trufflehog github, metafinder (needs `GITHUB_TOKEN`) |
-| 11 | Ports & services | `--active` | naabu, nmap -sV |
-| 12 | Vulnerability scanning | `--active` | nuclei (+ sqlmap/dalfox only with `--inject`) |
-| 13 | Subdomain takeover | in-scope DNS | subzy (subjack), dnsx -cname, provider fingerprinting |
+| 3 | Merge, resolve, alive | in-scope HTTP | httpx, whatweb, gowitness (eyewitness) |
+| 4 | URLs & endpoints | in-scope HTTP | waybackurls, gau, gauplus, katana, gospider, hakrawler, arjun |
+| 5 | JavaScript & secrets | in-scope HTTP | subjs, jsluice, jsleak, mantra, js-recon, gitleaks, trufflehog, source maps, regex sweep |
+| 6 | Directories & sensitive files | `--active` | feroxbuster (ffuf), bfac, roboxtractor, github-endpoints |
+| 7 | Infrastructure mapping | none | asnmap, whois/radb, mapcidr/prips, dnsx -ptr, tldbrute |
+| 8 | WAF bypass & origin IP | none | favirecon (httpx -favicon), analyticsrelationships, cdncheck |
+| 9 | Ports & services | `--active` | naabu, nmap -sV |
+| 10 | Vulnerability scanning | `--active` | nuclei (+ sqlmap/dalfox only with `--inject`) |
+| 11 | Subdomain takeover | in-scope DNS | subzy (subjack), dnsx -cname, provider fingerprinting |
+| 12 | GitHub & source intel | none | gitdorker, trufflehog github, metafinder (needs `GITHUB_TOKEN`) |
+| 13 | Virtual hosts | `--active` | ffuf `Host: FUZZ`, hosthunter |
 | 14 | Per-class attack-tool sweep | `--active` | the installed tools from the 12-class attack catalogue (dalfox, sqlmap, commix, sstimap, graphql-cop, git-dumper, snallygaster, nuclei -dast) |
 
 Phase selection: `--phases passive` (1,3,4,10 — zero packets), `recon`
@@ -84,7 +84,7 @@ reconx scope --eng demo --add api.partner.com --add 203.0.113.0/24
 
 Phases that brute-force or scan (2, 6, 9, 11, 12) refuse to run without
 `--active`. Injection testing (`sqlmap`, `dalfox`) additionally needs `--inject`.
-Phase 13 finds dangling CNAMEs and **never claims a bucket or app** — registering
+Phase 11 finds dangling CNAMEs and **never claims a bucket or app** — registering
 someone else's cloud resource is not recon.
 
 ## Reading a run: every tool says what happened
@@ -183,6 +183,22 @@ assetfinder: upstream.io → 29 line(s)
 Before this, such a project scanned only the first wildcard and the rest of the surface
 never appeared in any result. For `Ctx.run_per_wildcard` the input list is filtered per
 wildcard as well, so a crawler never receives a sibling domain's URLs.
+
+## IP and CIDR targets
+
+An address project (`-d 10.0.0.5`, `-d 10.0.0.0/24`, or a range added through the scope
+form's *IP range* option) uses a different order, because there are no names to discover:
+
+```
+phase 3  nmap -sn <range>   → infra_ips.txt (the live addresses)
+phase 5  httpx on those addresses (the project's ports included)
+phase 11 naabu/nmap on the same list, with the ports already seen live
+```
+
+Phases 1 and 2 report "address target — nothing to scrape/brute force" instead of running
+subdomain tools against an IP. The sweep runs first even in a domain project that has a CIDR
+in scope, and `infra_ips.txt` is unioned rather than replaced, so a second phase cannot
+erase the addresses the first one found.
 
 ## A tool that shows up in the round but never runs
 

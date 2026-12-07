@@ -40,3 +40,8 @@ tools/
 .idea/
 .DS_Store
 *.swp
+
+# Per-engagement runtime state: sessions carry credentials, filters/scans are target data
+session.json
+filters.txt
+*.session.json

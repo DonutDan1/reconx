@@ -82,3 +82,36 @@ class TestReadmeCommand(unittest.TestCase):
         from reconx import cli
 
         self.assertIs(cli.main.__globals__.get("cmd_readme"), cli.cmd_readme)
+
+
+class TestPhaseTable(unittest.TestCase):
+    """docs/phases.md is the table operators read to decide what runs when."""
+
+    def _rows(self):
+        import re
+
+        text = (Path(__file__).resolve().parent.parent / "docs" / "phases.md").read_text()
+        rows = []
+        for line in text.splitlines():
+            m = re.match(r"^\|\s*(\d{1,2})\s*\|\s*([^|]+?)\s*\|", line)
+            if m:
+                rows.append((int(m.group(1)), m.group(2).strip()))
+        return rows
+
+    def test_the_table_lists_every_phase_in_order(self):
+        rows = self._rows()
+        self.assertEqual([n for n, _ in rows[:14]], list(range(1, 15)),
+                         "the table must read 1..14 top to bottom")
+
+    def test_each_row_describes_the_phase_that_has_that_id(self):
+        from reconx import phases
+
+        stems = {1: "passive", 2: "active", 3: "merge", 4: "url", 5: "javascript",
+                 6: "director", 7: "infrastructure", 8: "waf", 9: "port", 10: "vulnerab",
+                 11: "subdomain", 12: "github", 13: "virtual", 14: "per-class"}
+        rows = {n: name for n, name in self._rows()[:14]}
+        for number, stem in stems.items():
+            with self.subTest(phase=number):
+                code_name = phases.PHASES[number]["name"].lower()
+                self.assertIn(stem, code_name)
+                self.assertIn(stem, rows[number].lower())

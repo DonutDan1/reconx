@@ -65,7 +65,7 @@ ROUNDS: tuple[dict, ...] = (
         "key": "alive",
         "round": 3,
         "title": "Consolidate & Live Web Servers",
-        "phase": 5,
+        "phase": 3,
         "why": (
             "Merge every source into one deduplicated set and probe it. What answers HTTP "
             "is the real attack surface, and everything after this point works on live "
@@ -78,7 +78,7 @@ ROUNDS: tuple[dict, ...] = (
         "key": "urls",
         "round": 4,
         "title": "URLs, Endpoints & Parameters",
-        "phase": 7,
+        "phase": 4,
         "why": (
             "Harvest every URL that has ever existed for the live hosts (archives first: "
             "they cost the target nothing), then crawl, then ask arjun which parameters "
@@ -92,7 +92,7 @@ ROUNDS: tuple[dict, ...] = (
         "key": "js",
         "round": 5,
         "title": "JavaScript & Secrets",
-        "phase": 8,
+        "phase": 5,
         "why": (
             "Modern apps ship their API surface inside JavaScript. Find the bundles, scan "
             "them locally first (jsluice, gitleaks, trufflehog), then hand what is left to "
@@ -105,7 +105,7 @@ ROUNDS: tuple[dict, ...] = (
         "key": "content",
         "round": 6,
         "title": "Content & Directory Discovery",
-        "phase": 9,
+        "phase": 6,
         "why": (
             "Not everything is linked. Directory and file brute force finds the admin "
             "panels, backups and staging copies nobody meant to publish."
@@ -117,7 +117,7 @@ ROUNDS: tuple[dict, ...] = (
         "key": "infra",
         "round": 7,
         "title": "Infrastructure: ASN, CIDR & PTR",
-        "phase": 3,
+        "phase": 7,
         "why": (
             "Ownership is the difference between one host and an organisation's whole "
             "address space. ASN and PTR pivots turn a domain list into IP ranges -- which "
@@ -127,10 +127,22 @@ ROUNDS: tuple[dict, ...] = (
         "counter": ("infra_ips.txt", "IPs"),
     },
     {
-        "key": "ports",
+        "key": "origin",
         "round": 8,
+        "title": "Origin IP & CDN",
+        "phase": 8,
+        "why": (
+            "A CDN in front of the target hides the origin. Favicon hashes, analytics ids "
+            "and CDN checks are the cheapest way to find the address the WAF is protecting."
+        ),
+        "tools": ("favirecon", "httpx", "analyticsrelationships", "cdncheck"),
+        "counter": ("origin_candidates.txt", "Candidates"),
+    },
+    {
+        "key": "ports",
+        "round": 9,
         "title": "Ports & Services",
-        "phase": 11,
+        "phase": 9,
         "why": (
             "The web ports are one view of the target. Ports and service banners are how a "
             "web finding becomes an infrastructure finding -- and the ports already known "
@@ -141,9 +153,9 @@ ROUNDS: tuple[dict, ...] = (
     },
     {
         "key": "vuln",
-        "round": 9,
+        "round": 10,
         "title": "Automated Vulnerability Scanning",
-        "phase": 12,
+        "phase": 10,
         "why": (
             "Templates cover the classes you cannot hand-test at scale. Treat the output as "
             "leads, not findings: every hit is verified by hand before it is reported."
@@ -153,9 +165,9 @@ ROUNDS: tuple[dict, ...] = (
     },
     {
         "key": "takeover",
-        "round": 10,
+        "round": 11,
         "title": "Subdomain Takeover",
-        "phase": 13,
+        "phase": 11,
         "why": (
             "A CNAME pointing at a provider nobody claimed is free real estate. The CNAME "
             "map runs first (one DNS pass, it names the provider), then the checkers; "
@@ -166,9 +178,9 @@ ROUNDS: tuple[dict, ...] = (
     },
     {
         "key": "source",
-        "round": 11,
+        "round": 12,
         "title": "Source Code & Secrets",
-        "phase": 10,
+        "phase": 12,
         "why": (
             "Code that leaked to a public repo often names the internal host, the staging "
             "key and the API nobody documented. This round hunts the target's own "
@@ -179,27 +191,15 @@ ROUNDS: tuple[dict, ...] = (
     },
     {
         "key": "vhost",
-        "round": 12,
+        "round": 13,
         "title": "Virtual Hosts",
-        "phase": 6,
+        "phase": 13,
         "why": (
             "One IP, many sites: a vhost that is not in DNS is still reachable with the "
             "right Host header, and it is often the internal one."
         ),
         "tools": ("ffuf", "hosthunter"),
         "counter": ("vhosts.txt", "Virtual hosts"),
-    },
-    {
-        "key": "origin",
-        "round": 13,
-        "title": "Origin IP & CDN",
-        "phase": 4,
-        "why": (
-            "A CDN in front of the target hides the origin. Favicon hashes, analytics ids "
-            "and CDN checks are the cheapest way to find the address the WAF is protecting."
-        ),
-        "tools": ("favirecon", "httpx", "analyticsrelationships", "cdncheck"),
-        "counter": ("origin_candidates.txt", "Candidates"),
     },
     {
         "key": "attack",
@@ -263,6 +263,12 @@ def _count(path: Path) -> int:
 ALIASES = {"nuclei-dast": "nuclei"}   # nuclei -dast is a mode, not a binary
 
 
+def _steps_for(phase: int) -> tuple[str, ...]:
+    from . import plan as plan_mod
+
+    return plan_mod.STEPS.get(int(phase), ())
+
+
 def _plan_order(keys: tuple[str, ...], phase: int | None, subset: bool = False) -> list[str]:
     """Enabled tools for a phase, in the order the plan puts them.
 
@@ -285,9 +291,9 @@ def _tool_rows(keys: tuple[str, ...], phase: int | None = None,
                states: dict | None = None, ran: bool = False) -> list[dict]:
     """Availability for a round's tools, plus whether it can run on its own.
 
-    ``runnable`` is true only when a single-tool recipe exists in ``toollib`` — that is
-    what the per-tool Run button calls. A tool without one still shows in the round
-    (the phase runs it); it just has no button of its own.
+    ``runnable`` is true for any installed tool: the Run button uses the single-tool
+    recipe when ``toollib`` has one, and otherwise runs the phase through ``Ctx.only``,
+    which keeps the phase's order and artifacts but runs nothing else.
     """
     rows = []
     for key in keys:
@@ -301,7 +307,10 @@ def _tool_rows(keys: tuple[str, ...], phase: int | None = None,
             "purpose": tool.purpose,
             "installed": tool.available,
             "weight": tool.weight,
-            "runnable": bool(single and tool.available),
+            # every installed tool can be run on its own: with a single-tool recipe when
+            # one exists, otherwise through the phase restricted to this tool (Ctx.only)
+            "runnable": bool(tool.available),
+            "recipe": bool(single),
             "kind": "recon",
             "phase": phase,
             # what the last run of this phase did with this tool: ok / empty / failed /
@@ -338,6 +347,12 @@ def build(eng) -> dict:
         if meta is None:                      # engine dropped a phase: hide the round
             continue
         filename, label = spec["counter"]
+        rows = _tool_rows(_plan_order(spec["tools"], phase_no, bool(spec.get("subset"))),
+                          phase_no,
+                          (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
+                          ran=(phase_meta.get(str(phase_no)) or {}).get("status")
+                          in ("done", "failed", "skipped"))
+        every = set(spec["tools"]) | set(_steps_for(phase_no))
         rounds.append({
             "key": spec["key"],
             "round": spec["round"],
@@ -346,20 +361,14 @@ def build(eng) -> dict:
             "phase": phase_no,
             "phase_name": meta["name"],
             "active": bool(meta["active"]),
-            "tools": _tool_rows(_plan_order(spec["tools"], phase_no,
-                                            bool(spec.get("subset"))), phase_no,
-                                (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
-                                ran=(phase_meta.get(str(phase_no)) or {}).get("status")
-                                    in ("done", "failed", "skipped")),
+            "tools": rows,
+            # how many of the phase's tools the plan hides: a short round must say so
+            "hidden_tools": max(0, len(every) - len(rows)),
             "counter": {"label": label, "value": _count(artifacts / filename), "artifact": filename},
             "done": _count(artifacts / filename) > 0,
             # how many of this round's tools are missing but installable — drives the
             # per-round "Install missing (n)" button
-            "missing": sum(1 for row in _tool_rows(_plan_order(spec["tools"], phase_no,
-                                                              bool(spec.get("subset"))), phase_no,
-                                                   (phase_meta.get(str(phase_no)) or {}).get("tool_states"),
-                                                   ran=(phase_meta.get(str(phase_no)) or {}).get("status")
-                                                       in ("done", "failed", "skipped"))
+            "missing": sum(1 for row in rows
                            if not row["installed"] and registry.installable(row["key"])),
         })
 

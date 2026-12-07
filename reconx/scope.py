@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from urllib.parse import urlsplit
 
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$")
@@ -22,6 +23,8 @@ def normalise(target: str) -> str:
     target = (target or "").strip()
     if not target:
         raise ValueError("empty target")
+    if _is_cidr(target):
+        return target.lower()                     # a range keeps its mask
     if "://" in target:
         host = urlsplit(target).hostname or ""
     elif "/" in target and not target.startswith("/"):
@@ -46,6 +49,45 @@ def _is_cidr(value: str) -> bool:
         return False
 
 
+_RESOLVES_CACHE: dict[str, bool] = {}
+
+
+def _resolves(name: str) -> bool:
+    """Does this single-label name exist? Cached — scope lists are processed in bulk."""
+    if name in _RESOLVES_CACHE:
+        return _RESOLVES_CACHE[name]
+    try:
+        socket.getaddrinfo(name, None)
+        ok = True
+    except (OSError, UnicodeError):
+        ok = False
+    _RESOLVES_CACHE[name] = ok
+    return ok
+
+
+def _strip_port(value: str) -> str:
+    text = (value or "").strip()
+    if "://" in text:
+        try:
+            host = urlsplit(text).hostname or ""
+        except ValueError:
+            host = ""
+        return host or text
+    if text.count(":") == 1 and "/" not in text:
+        host, _, port = text.partition(":")
+        if port.isdigit():
+            return host
+    return text
+
+
+def _is_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address((value or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
 def _as_ip(value: str):
     try:
         return ipaddress.ip_address(value)
@@ -63,20 +105,27 @@ def classify(value: str) -> tuple[str, str]:
     """
     raw = (value or "").strip()
     if not raw:
-        raise ValueError("enter a domain, a subdomain or a CIDR range")
+        raise ValueError("enter a domain, a subdomain, an IP or a CIDR range")
     if "/" in raw and "://" not in raw:
-        import ipaddress
-
         try:
             net = ipaddress.ip_network(raw, strict=False)
         except ValueError as exc:
             raise ValueError(f"{raw!r} is not a valid CIDR range") from exc
         return "cidr", str(net)
+    # An address with a port (``127.0.0.1:8790``) or a URL to one is still an address:
+    # strip the port/path and classify what is left, the port is kept by the project.
+    address = _strip_port(raw)
+    if _is_ip(address):
+        return "ip", str(ipaddress.ip_address(address))
     host = normalise(raw)
+    # A single-label name is a legitimate target when it is localhost or when it actually
+    # resolves (an internal shortname like `devbox`); a bare typo (`junk`) still fails.
+    if host and "." not in host and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", host):
+        if host == "localhost" or _resolves(host):
+            return "subdomain", host
     if not host or " " in host:
         raise ValueError("that does not look like a domain")
-    if host.replace(".", "").isdigit():
-        raise ValueError("use a CIDR range for IP scope, e.g. 203.0.113.0/24")
+
     if "." not in host or not host.split(".")[-1].isalpha():
         raise ValueError("need a dotted domain, e.g. example.com or api.example.com")
     if any(len(label) > 63 for label in host.split(".")):
@@ -174,6 +223,11 @@ class Scope:
 
         Returns the entries actually written.
         """
+        if kind == "ip":
+            if self.has_entry(host):
+                return []
+            self.add(host)
+            return [host]
         if kind != "wildcard":
             if self.has_entry(host) or self.allows(host):
                 return []

@@ -134,9 +134,16 @@ class TestClassifyScope(unittest.TestCase):
     def test_rejects_junk(self):
         from reconx.dashboard import classify_scope
 
-        for bad in ("", "   ", "localhost", "10.0.0.5", "not a domain", "x" * 70 + ".com"):
+        for bad in ("", "   ", "no-such-host-zz", "10.0.0", "not a domain",
+                    "x" * 70 + ".com"):
             with self.assertRaises(ValueError, msg=bad):
                 classify_scope(bad)
+        # an address, an address with a port and localhost are legitimate scope entries
+        self.assertEqual(classify_scope("10.0.0.5"), ("ip", "10.0.0.5"))
+        self.assertEqual(classify_scope("2001:db8::1"), ("ip", "2001:db8::1"))
+        self.assertEqual(classify_scope("127.0.0.1:8790"), ("ip", "127.0.0.1"))
+        self.assertEqual(classify_scope("localhost"), ("subdomain", "localhost"))
+        self.assertEqual(classify_scope("http://localhost:8790"), ("subdomain", "localhost"))
 
     def test_scope_wildcard_semantics(self):
         scope = Scope(["example.com", "*.example.com"])
@@ -252,9 +259,17 @@ class TestHTTPAuthFlow(unittest.TestCase):
 
     def test_07_scope_rejects_junk(self):
         status, body = self._req("/api/scope", "POST",
-                                 {"eng": "example-com", "value": "localhost"},
+                                 {"eng": "example-com", "value": "no-such-host-zz"},
                                  csrf=TestHTTPAuthFlow.csrf)
         self.assertEqual(status, 400)
+
+    def test_07b_scope_accepts_localhost_and_a_url(self):
+        for value in ("localhost", "http://localhost:8790/"):
+            status, body = self._req("/api/scope", "POST",
+                                     {"eng": "example-com", "value": value},
+                                     csrf=TestHTTPAuthFlow.csrf)
+            self.assertEqual(status, 200, body)
+            self.assertIn("localhost", body["entries"])
 
     def test_08_duplicate_scope_is_noop(self):
         status, body = self._req("/api/scope", "POST",

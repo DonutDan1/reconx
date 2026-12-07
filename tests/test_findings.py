@@ -98,7 +98,7 @@ class TestOther(unittest.TestCase):
         rows = findings.other_metadata(eng)
         self.assertEqual(rows[0]["artifact"], "dirs.txt")
         self.assertEqual(rows[0]["lines"], 2)
-        self.assertEqual(rows[0]["phase"], 9)
+        self.assertEqual(rows[0]["phase"], 6)      # directories are phase 6
 
     def test_summary_counts(self):
         eng = make_eng()
@@ -124,3 +124,40 @@ class TestApiAndUi(unittest.TestCase):
         for needle in ("sectParams", "sectSecrets", "sectOther", "metaSect",
                        "findingsRender", "redacted"):
             self.assertIn(needle, page)
+
+
+class TestCaching(unittest.TestCase):
+    """The overview strip polls /api/state every second; parsing must not run each time."""
+
+    def test_an_unchanged_project_is_parsed_once(self):
+        from reconx import findings
+
+        eng = make_eng()
+        (eng.artifacts / "params.txt").write_text("https://a/x?id=1\n")
+        findings.summary_cached(eng)
+        first = findings._CACHE[str(eng.root)]
+        findings.summary_cached(eng)
+        self.assertIs(findings._CACHE[str(eng.root)], first, "the cache entry was replaced")
+
+    def test_a_rewritten_artifact_invalidates_it(self):
+        import time
+
+        from reconx import findings
+
+        eng = make_eng()
+        (eng.artifacts / "params.txt").write_text("https://a/x?id=1\n")
+        self.assertEqual(findings.counts_cached(eng)["params"], 1)
+        time.sleep(0.01)
+        (eng.artifacts / "params.txt").write_text(
+            "https://a/x?id=1\nhttps://a/y?q=2\nhttps://a/z?r=3\n")
+        self.assertEqual(findings.counts_cached(eng)["params"], 3)
+
+    def test_counts_are_the_lengths_of_the_tables(self):
+        from reconx import findings
+
+        eng = make_eng()
+        (eng.artifacts / "params.txt").write_text("https://a/x?id=1\n")
+        (eng.artifacts / "takeover_candidates.txt").write_text("a -> x.s3.amazonaws.com\n")
+        counts = findings.counts_cached(eng)
+        self.assertEqual(set(counts), {"params", "secrets", "other"})
+        self.assertEqual(counts["other"], len(findings.other_metadata(eng)))

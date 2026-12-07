@@ -177,6 +177,8 @@ def other_metadata(eng) -> list[dict]:
             rows.append({"kind": "other", "artifact": name, "label": label, "note": note,
                          "lines": lines, "bytes": stat.st_size,
                          "phase": catalog.phase_for(name),
+                         "relevant": bool(catalog.why(name)),
+                         "why": catalog.why(name),
                          "age_s": int(time.time() - stat.st_mtime)})
         except OSError:
             continue
@@ -195,3 +197,49 @@ def summary(eng) -> dict:
         "other": other,
         "counts": {"secrets": len(secrets), "params": len(params), "other": len(other)},
     }
+
+
+# ----------------------------------------------------------------------------- caching
+# The overview strip and the Metadata chips must show the same numbers, and /api/state is
+# polled every second: parse once per artifact change, not per request.
+_CACHE: dict[str, tuple[tuple, dict]] = {}
+
+CONSULTED = tuple(dict.fromkeys(
+    [*SECRET_ARTIFACTS, *PARAM_ARTIFACTS, "arjun_params.txt"]
+    + [name for name, _, _ in OTHER_ARTIFACTS]))
+
+
+def _signature(eng) -> tuple:
+    out = []
+    for name in CONSULTED:
+        path = Path(eng.artifacts) / name
+        try:
+            stat = path.stat()
+            out.append((name, stat.st_size, int(stat.st_mtime)))
+        except OSError:
+            out.append((name, 0, 0))
+    return tuple(out)
+
+
+def summary_cached(eng) -> dict:
+    """``summary(eng)`` memoised on the artifacts' size and mtime.
+
+    A run rewrites these files constantly, so the key is the signature, not a timestamp:
+    unchanged artifacts reuse the parsed rows, a new line anywhere re-parses.
+    """
+    key = str(getattr(eng, "root", eng))
+    signature = _signature(eng)
+    hit = _CACHE.get(key)
+    if hit and hit[0] == signature:
+        return hit[1]
+    data = summary(eng)
+    _CACHE[key] = (signature, data)
+    return data
+
+
+def counts_cached(eng) -> dict:
+    """The counters the dashboard shows: one number per section, from the parsed rows."""
+    data = summary_cached(eng)
+    return {"params": len(data.get("params") or []),
+            "secrets": len(data.get("secrets") or []),
+            "other": len(data.get("other") or [])}

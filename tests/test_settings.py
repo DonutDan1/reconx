@@ -496,6 +496,63 @@ class TestWordlistChoice(unittest.TestCase):
         self.assertTrue(resolved.is_file())
 
 
+
+class TestGovernorPillMatchesTheSetting(unittest.TestCase):
+    """The header pill said "light" while the selector said "normal".
+
+    The pill was rendered from a governor resolved once at server start; the selector read
+    the saved setting. After a change they disagreed until a restart.
+    """
+
+    def test_state_resolves_the_profile_at_request_time(self):
+        import inspect
+
+        from reconx import dashboard
+
+        source = inspect.getsource(dashboard.Handler._state)
+        self.assertIn("settings_mod.load()", source)
+        self.assertIn("preferred_profile()", source)
+        self.assertNotIn("Governor.auto(self.profile", source)
+
+    def test_the_payload_names_both_sides(self):
+        import inspect
+
+        from reconx import dashboard
+
+        source = inspect.getsource(dashboard.Handler._state)
+        self.assertIn('"requested": requested', source)
+
+    def test_a_run_uses_the_saved_profile(self):
+        import inspect
+
+        from reconx import dashboard
+
+        source = inspect.getsource(dashboard)
+        self.assertIn("profile=body.get(\"profile\") or cfg.preferred_profile()", source)
+
+    def test_settings_reports_what_auto_resolves_to(self):
+        import inspect
+
+        from reconx import dashboard
+
+        source = inspect.getsource(dashboard)
+        self.assertIn('"effective_profile": preview.get("profile")', source)
+
+    def test_the_pill_names_the_setting_when_they_differ(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("auto → ", page + "")
+        self.assertIn("auto (${g.profile})", page)
+
+    def test_the_selector_follows_a_change_without_a_reload(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertIn("document.activeElement!==sel", page,
+                      "the selector must sync unless the operator is using it")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

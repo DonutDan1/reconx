@@ -1,5 +1,12 @@
 # reconx
 
+![version](https://img.shields.io/badge/version-0.40.0-blue)
+![python](https://img.shields.io/badge/python-3.10%2B-informational)
+![license](https://img.shields.io/badge/license-MIT-lightgrey)
+
+**v0.40.0** — see [PATCHNOTES.md](PATCHNOTES.md) for what changed (or run `reconx whatsnew`); [CHANGELOG.md](CHANGELOG.md) has the full history. `reconx --version` prints the same string,
+and the dashboard shows it next to the wordmark (`v0.40.0 · 14 phases`).
+
 Scope-guarded, resource-governed web recon for bug bounty: 14 phases, 100+ tools, a
 dashboard, and a Discord front-end. A tool that fails does not end the phase; a phase that
 runs out of time says what it skipped instead of returning nothing.
@@ -48,9 +55,13 @@ reported, never fatal. Distributions and tool sets: [docs/install.md](docs/insta
 | 4 | Origin IP & CDN | favicon, analytics, CDN pivots behind the WAF | |
 | 14 | Attack Surface Tools | the per-class tools, against the endpoint list | yes |
 
-One round per phase, ordered so each has its inputs: 1 → 2 → 5 → 7 → 8 → 9 → 3 → 11 →
-12 → 13 → 10 → 6 → 4 → 14. Each phase has one time budget (15/30/45 min by profile); a tool
-that cannot finish is reported *not attempted* rather than started and killed.
+One round per phase, numbered in the order they run: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 →
+10 → 11 → 12 → 13 → 14 — passive names, DNS bruteforce, merge + live hosts, URLs, JavaScript,
+directories, infrastructure (ASN/CIDR/PTR), **origin IP & CDN**, ports & services, vulnerability
+scan, takeover, source code, virtual hosts, attack-tool sweep. Origin runs before ports on
+purpose: a CDN edge only tells you about the edge, so the ports are scanned on the address the
+origin pass decided is real. Each phase has one time budget (15/30/45 min by profile); a
+tool that cannot finish is reported *not attempted* rather than started and killed.
 
 ## What a run gives you
 

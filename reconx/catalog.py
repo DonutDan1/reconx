@@ -31,100 +31,101 @@ OWNER: dict[str, int] = {
     "subs_ffuf_raw.txt": 2,
     "subs_ffuf.txt": 2,
     # 3 - infrastructure
-    "asnmap_raw.txt": 3,
-    "asnmap_ips.txt": 3,
-    "spk.json": 3,
-    "asns.txt": 3,
-    "cidrs.txt": 3,
-    "infra_ips.txt": 3,
-    "ptr_domains.txt": 3,
-    "tld_variants.txt": 3,
+    "asnmap_raw.txt": 7,
+    "nmap_sweep.txt": 7,
+    "asnmap_ips.txt": 7,
+    "spk.json": 7,
+    "asns.txt": 7,
+    "cidrs.txt": 7,
+    "infra_ips.txt": 7,
+    "ptr_domains.txt": 7,
+    "tld_variants.txt": 7,
     # 4 - origin / WAF
-    "favicon_hash.txt": 4,
-    "analytics_related.txt": 4,
-    "cdn_classification.txt": 4,
-    "origin_candidates.txt": 4,
+    "favicon_hash.txt": 8,
+    "analytics_related.txt": 8,
+    "cdn_classification.txt": 8,
+    "origin_candidates.txt": 8,
     # 5 - consolidation + live hosts
-    "subs_all.txt": 5,
-    "alive_raw.txt": 5,
-    "alive.txt": 5,
-    "alive_enriched.txt": 5,
-    "whatweb.txt": 5,
+    "subs_all.txt": 3,
+    "alive_raw.txt": 3,
+    "alive.txt": 3,
+    "alive_enriched.txt": 3,
+    "whatweb.txt": 3,
     # 6 - virtual hosts
-    "vhost_hosthunter.txt": 6,
-    "vhosts.txt": 6,
+    "vhost_hosthunter.txt": 13,
+    "vhosts.txt": 13,
     # 7 - URLs and parameters
-    "urls_cdx.txt": 7,
-    "urls_cdx.json": 7,
-    "urls_wayback.txt": 7,
-    "urls_gau.txt": 7,
-    "urls_gauplus.txt": 7,
-    "urls_katana.txt": 7,
-    "urls_gospider.txt": 7,
-    "urls_hakrawler.txt": 7,
-    "urls_all.txt": 7,
-    "js_urls.txt": 7,
-    "params.txt": 7,
-    "arjun_params.txt": 7,
+    "urls_cdx.txt": 4,
+    "urls_cdx.json": 4,
+    "urls_wayback.txt": 4,
+    "urls_gau.txt": 4,
+    "urls_gauplus.txt": 4,
+    "urls_katana.txt": 4,
+    "urls_gospider.txt": 4,
+    "urls_hakrawler.txt": 4,
+    "urls_all.txt": 4,
+    "js_urls.txt": 4,
+    "params.txt": 4,
+    "arjun_params.txt": 4,
     # 8 - JavaScript
-    "js_files.txt": 8,
-    "js_subjs.txt": 8,
-    "js_jsluice_secrets.txt": 8,
-    "js_jsluice_urls.txt": 8,
-    "js_jsleak.txt": 8,
-    "js_mantra.txt": 8,
-    "js_sourcemaps.txt": 8,
-    "js_links.txt": 8,
-    "secrets.txt": 8,
-    "secrets_trufflehog.jsonl": 8,
-    "secrets_gitleaks.json": 8,
-    "js_recon_strings.json": 8,
-    "js_recon_extracted.json": 8,
-    "js_recon.txt": 8,
-    "js_endpoints.txt": 8,
+    "js_files.txt": 5,
+    "js_subjs.txt": 5,
+    "js_jsluice_secrets.txt": 5,
+    "js_jsluice_urls.txt": 5,
+    "js_jsleak.txt": 5,
+    "js_mantra.txt": 5,
+    "js_sourcemaps.txt": 5,
+    "js_links.txt": 5,
+    "secrets.txt": 5,
+    "secrets_trufflehog.jsonl": 5,
+    "secrets_gitleaks.json": 5,
+    "js_recon_strings.json": 5,
+    "js_recon_extracted.json": 5,
+    "js_recon.txt": 5,
+    "js_endpoints.txt": 5,
     # 9 - content discovery
-    "dirs_ferox.txt": 9,
-    "dirs.txt": 9,
-    "backup_files.txt": 9,
-    "robots_history.txt": 9,
-    "github_endpoints.txt": 9,
+    "dirs_ferox.txt": 6,
+    "dirs.txt": 6,
+    "backup_files.txt": 6,
+    "robots_history.txt": 6,
+    "github_endpoints.txt": 6,
     # 10 - source intelligence
-    "gitdorker.txt": 10,
-    "github_secrets.jsonl": 10,
-    "metadata.txt": 10,
+    "gitdorker.txt": 12,
+    "github_secrets.jsonl": 12,
+    "metadata.txt": 12,
     # 11 - ports
-    "ports_open.txt": 11,
-    "nmap_versions.txt": 11,
+    "ports_open.txt": 9,
+    "nmap_versions.txt": 9,
     # 12 - vulnerability scanning
-    "nuclei.txt": 12,
-    "nuclei_exposures.txt": 12,
-    "param_fuzz.txt": 12,
-    "dalfox.txt": 12,
+    "nuclei.txt": 10,
+    "nuclei_exposures.txt": 10,
+    "param_fuzz.txt": 10,
+    "dalfox.txt": 10,
     # 13 - takeover
-    "takeover_subzy.txt": 13,
-    "takeover_candidates.txt": 13,
-    "dns_cnames.txt": 13,
+    "takeover_subzy.txt": 11,
+    "takeover_candidates.txt": 11,
+    "dns_cnames.txt": 11,
     # phase 14 - attack sweep writes one file per class
     "idor_candidates.txt": 14,
 }
 
 # Names that carry a host or a tool suffix: ``dirs_203.0.113.10.txt``, ``backup_host.txt``.
 PREFIX_OWNER: tuple[tuple[str, int], ...] = (
-    ("dirs_", 9),
-    ("backup_", 9),
+    ("dirs_", 6),
+    ("backup_", 6),
     ("subs_", 1),          # anything else the passive round invents
-    ("js_", 8),
-    ("urls_", 7),
-    ("nuclei_", 12),
-    ("vhost", 6),
-    ("metafinder_", 10),
-    ("screenshots/", 5),
+    ("js_", 5),
+    ("urls_", 4),
+    ("nuclei_", 10),
+    ("vhost", 13),
+    ("metafinder_", 12),
+    ("screenshots/", 3),
 )
 
 # Sub-directories a phase owns outright (screenshots, downloads, per-host folders).
 DIR_OWNER: tuple[tuple[str, int], ...] = (
-    ("screenshots", 5),
-    ("downloads", 8),
+    ("screenshots", 3),
+    ("downloads", 5),
 )
 
 
@@ -170,3 +171,47 @@ def grouped(names: list[str]) -> dict[str, list[str]]:
     if None in buckets:
         order.append(None)
     return {label(p): sorted(buckets[p]) for p in order}
+
+
+# The artifacts an operator reads first. Ordered: each entry builds on the one above it,
+# so "relevant" means "what the next decision needs", not "the biggest file".
+RELEVANT: tuple[tuple[str, str], ...] = (
+    ("alive.txt", "what answered HTTP — every later phase keys off this list"),
+    ("subs_all.txt", "every subdomain found, merged and de-duplicated"),
+    ("urls_all.txt", "crawl + archive URLs, the endpoint surface"),
+    ("dirs.txt", "paths found by content discovery"),
+    ("ports_open.txt", "open ports and the services behind them"),
+    ("js_files.txt", "JavaScript bundles worth reading"),
+    ("secrets.txt", "secrets found in JavaScript and responses"),
+    ("params.txt", "parameters worth fuzzing, de-duplicated"),
+    ("nuclei.txt", "automated scanner hits"),
+    ("takeover_candidates.txt", "dangling CNAMEs sitting at claimable providers"),
+    ("vhosts.txt", "virtual hosts that answer on an address but not in DNS"),
+)
+
+_WHY = dict(RELEVANT)
+
+
+def why(name: str) -> str:
+    """One line explaining why an artifact is worth opening (empty when it is not)."""
+    return _WHY.get(name, "")
+
+
+def relevant(files) -> list[dict]:
+    """The relevant subset of ``files``, in :data:`RELEVANT` order.
+
+    ``files`` is the list the API already builds (``name``, ``lines``, ``size``,
+    ``phase``, ``phase_label``); anything absent or empty is dropped, so the section
+    never advertises a file that has nothing in it.
+    """
+    by_name = {str(f.get("name")): f for f in (files or [])}
+    out: list[dict] = []
+    for name, reason in RELEVANT:
+        entry = by_name.get(name)
+        if not entry:
+            continue
+        lines = entry.get("lines")
+        if lines == 0:
+            continue
+        out.append({**entry, "why": reason})
+    return out

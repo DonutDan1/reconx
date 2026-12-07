@@ -312,11 +312,18 @@ class RunManager:
         """
         if self.busy():
             return False, "a run is already in progress"
+        phase_for_tool = None
         if kind == "recon":
-            tool = toollib_mod.TOOLS.get(key)
-            if tool is None:
-                return False, f"unknown recon tool {key!r}"
-            if not tool.installed:
+            recipe = toollib_mod.TOOLS.get(key)
+            if recipe is None:
+                # No single-tool recipe: run the phase that owns the tool, restricted to
+                # that tool. Same order, same artifacts, same notes — just narrower.
+                phase_for_tool = plan_mod.phase_of(key)
+                if phase_for_tool is None:
+                    return False, f"unknown recon tool {key!r}"
+                if not registry.available(key):
+                    return False, f"{key} is not installed"
+            elif not recipe.installed:
                 return False, f"{key} is not installed"
             name = key
         elif kind == "attack":
@@ -361,8 +368,18 @@ class RunManager:
                                 extra_env=user_env, cancel=self.cancel)
                 ctx = phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=False,
                                      active=True, inject=False, opts={})
-                if kind == "recon":
+                if kind == "recon" and phase_for_tool is None:
                     result = toollib_mod.run(ctx, key, target)
+                elif kind == "recon":
+                    report = engine.run(eng, [phase_for_tool], profile=profile,
+                                            jobs=jobs, active=True, only=key,
+                                            on_event=self.emit, cancel=self.cancel,
+                                            username=username)
+                    first = (report.results or [{}])[0]
+                    result = {"count": first.get("count", 0),
+                              "artifacts": first.get("artifacts", []),
+                              "notes": first.get("notes", []),
+                              "tool_states": first.get("tool_states", {})}
                 else:
                     result = phases_mod.run_attack_tool(ctx, key, target)
                 self.last = {"kind": kind, "tool": key, "name": name, **result}
@@ -422,7 +439,8 @@ header{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:18px
   border-bottom:1px solid var(--line)}
 .brand{display:flex;align-items:baseline;gap:2px;font:600 17px/1 var(--sans);letter-spacing:-.2px}
 .brand em{font-style:normal;color:var(--accent)}
-.brand small{font:500 10px/1 var(--mono);color:var(--faint);margin-left:8px;letter-spacing:.8px}
+.brand small{font:500 10px/1 var(--mono);color:var(--faint);margin-left:8px;letter-spacing:.8px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34ch}
 .tabs{display:flex;gap:2px;margin-left:6px;background:var(--surface);padding:3px;border-radius:9px;
   border:1px solid var(--line)}
 .tabs button{background:none;border:0;color:var(--muted);font:500 13px var(--sans);
@@ -453,8 +471,47 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
 .view{display:none}
 .view.on{display:block}
 
+/* ---------- what's new (click the version) ---------- */
+#ver{cursor:pointer;border-bottom:1px dotted transparent}
+#ver:hover{color:var(--text);border-bottom-color:var(--line2)}
+.wn-overlay{position:fixed;inset:0;z-index:60;display:flex;align-items:flex-start;
+  justify-content:center;padding:8vh 20px 40px;background:rgba(4,7,11,.62);
+  backdrop-filter:blur(3px)}
+.wn-overlay[hidden]{display:none}
+.wn-panel{width:100%;max-width:760px;max-height:78vh;display:flex;flex-direction:column;
+  background:var(--surface);border:1px solid var(--line2);border-radius:14px;
+  box-shadow:0 30px 80px rgba(0,0,0,.55)}
+.wn-hd{display:flex;align-items:center;gap:10px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.wn-hd h3{margin:0;font:600 15px var(--sans)}
+.wn-hd .tag{font:500 10px var(--mono);color:var(--faint);letter-spacing:.6px;
+  border:1px solid var(--line2);border-radius:20px;padding:2px 8px}
+.wn-x{margin-left:auto;background:none;border:1px solid var(--line2);color:var(--muted);
+  border-radius:8px;width:28px;height:28px;font-size:15px;line-height:1;cursor:pointer}
+.wn-x:hover{color:var(--text);border-color:var(--accent)}
+.wn-body{padding:6px 18px 18px;overflow:auto;font:400 13px/1.6 var(--sans);color:#cbd7e6}
+.wn-body h3{margin:18px 0 6px;font:600 13px var(--mono);color:var(--accent);
+  letter-spacing:.4px;text-transform:uppercase}
+.wn-body h4{margin:14px 0 4px;font:600 12.5px var(--sans);color:var(--text)}
+.wn-body p{margin:8px 0}
+.wn-body ul{margin:6px 0 10px;padding-left:20px}
+.wn-body li{margin:3px 0}
+.wn-body code{background:var(--surface2);border:1px solid var(--line);border-radius:5px;
+  padding:1px 5px;font:400 12px var(--mono);color:#9fd0ff}
+.wn-body b{color:var(--text)}
+.wn-body pre{background:var(--surface2);border:1px solid var(--line);border-radius:8px;
+  padding:10px 12px;overflow:auto;font:400 12px var(--mono)}
+.wn-ft{display:flex;align-items:center;gap:10px;padding:10px 16px;
+  border-top:1px solid var(--line);color:var(--faint);font:400 11.5px var(--sans)}
+.wn-ft button{margin-left:auto;background:var(--surface2);border:1px solid var(--line2);
+  color:var(--muted);border-radius:8px;padding:5px 10px;font:500 11.5px var(--sans);cursor:pointer}
+.wn-ft button:hover{color:var(--text);border-color:var(--accent)}
+@media (max-width:700px){.wn-overlay{padding:4vh 10px}.wn-panel{max-height:88vh}}
+
 /* ---------- stats ---------- */
-.stats{display:grid;grid-template-columns:repeat(7,1fr);gap:12px;margin-bottom:22px}
+/* the strip travels with the nav bar: both stay put while the page scrolls under them */
+.stats{display:grid;grid-template-columns:repeat(7,1fr);gap:12px;margin:0 -20px 18px;
+  padding:12px 20px 13px;position:sticky;top:var(--hh,60px);z-index:24;
+  background:var(--bg);box-shadow:0 12px 16px -14px rgba(0,0,0,.95)}
 .stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px;
   position:relative;overflow:hidden}
 .stat .n{font:600 26px/1.1 var(--mono);letter-spacing:-.5px}
@@ -559,6 +616,30 @@ main{max-width:1560px;margin:0 auto;padding:20px 20px 40px}
   border-bottom:1px solid #161e28;cursor:pointer;font:400 13px var(--mono);color:#c8d6e6;text-align:left}
 .file:hover{background:var(--surface2)}
 .file.sel{background:var(--surface3);box-shadow:inset 2px 0 0 var(--accent)}
+.art-group.rel .file{display:grid;grid-template-columns:auto 1fr auto;gap:2px 8px;
+  align-items:baseline}
+.art-group.rel .file .star{grid-area:1/1}
+.art-group.rel .file .nm{grid-area:1/2;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.art-group.rel .file .cnt{grid-area:1/3;text-align:right}
+.art-group.rel .file .why{grid-area:2/2/3/4;color:var(--faint);font:400 11px/1.35 var(--sans);
+  overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.file .star{color:var(--accent);font-size:11px}
+.file.flash{animation:flashRow 1.6s ease-out}
+.art-link{cursor:pointer;color:var(--text);text-decoration:underline dotted rgba(88,166,255,.35);
+  text-underline-offset:3px}
+.art-link:hover{color:var(--accent);text-decoration:underline}
+tr.art-row:hover{background:var(--surface2)}
+tr.art-row:hover .art-link{text-decoration:underline}
+@keyframes flashRow{0%{background:rgba(88,166,255,.28);box-shadow:inset 2px 0 0 var(--accent)}
+  100%{background:transparent;box-shadow:none}}
+/* the strip that holds the artifacts an operator reads first */
+.art-group.rel{margin-bottom:14px;border:1px solid #22405f;border-radius:10px;overflow:hidden;
+  background:linear-gradient(180deg,rgba(88,166,255,.07),rgba(88,166,255,.02))}
+.art-group.rel .art-gh{border-bottom:1px solid #22405f;background:rgba(88,166,255,.10)}
+.art-group.rel .art-gh .nm{color:var(--accent)}
+.art-group.rel .file{border-bottom:1px solid #182636}
+.art-group.rel .file:last-child{border-bottom:0}
 .file .nm{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .file .cnt{font:500 11px var(--mono);color:var(--faint);background:#0d1218;border:1px solid var(--line);
   border-radius:5px;padding:1px 7px}
@@ -717,6 +798,9 @@ display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--surface
 .wf-why{display:none;margin:10px 0 0;font:12.5px/1.65 var(--sans);color:var(--muted);
   border-left:2px solid var(--accent);padding:2px 0 2px 12px}
 .wf-why.on{display:block}
+.wf-empty{grid-column:1/-1;padding:10px 12px;border:1px dashed var(--line);border-radius:10px;
+  color:var(--faint);font:400 12px var(--sans)}
+.wf-hid{grid-column:1/-1;color:var(--faint);font:400 11px var(--sans);margin-top:2px}
 .wf-tools{display:grid;grid-template-columns:repeat(auto-fill,minmax(228px,1fr));gap:10px;margin-top:12px}
 .wf-tool{border:1px solid var(--line);background:var(--surface2);border-radius:9px;padding:11px 13px;
   display:flex;flex-direction:column;gap:6px;min-height:96px}
@@ -923,14 +1007,16 @@ details.acc.card > *:not(summary){margin-top:10px}
   .brand small{display:none}
 }
 @media(max-width:760px){
-  .stats{grid-template-columns:repeat(2,1fr)}
+  .stats{grid-template-columns:repeat(2,1fr);position:static;background:none;backdrop-filter:none}
   #govPill{display:none}
   main{padding:16px 14px 32px}
+  .stats{margin-left:-14px;margin-right:-14px;padding-left:14px;padding-right:14px}
   .phase .foot{flex-wrap:wrap}
 }
 </style></head><body>
 <header>
-  <div class="brand">re<em>con</em>x<small id="ver"></small></div>
+  <div class="brand">re<em>con</em>x<small id="ver" role="button" tabindex="0"
+    title="what changed in this version"></small></div>
   <div class="tabs">
     <button id="tab-workflow" data-view="workflow">Workflow</button>
     <button id="tab-capture" data-view="capture">Capture</button>
@@ -964,6 +1050,18 @@ details.acc.card > *:not(summary){margin-top:10px}
   </div>
 </header>
 
+<div class="wn-overlay" id="wnOverlay" hidden>
+  <div class="wn-panel" role="dialog" aria-modal="true" aria-labelledby="wnTitle" tabindex="-1">
+    <div class="wn-hd">
+      <h3 id="wnTitle">What's new</h3>
+      <span class="tag" id="wnTag"></span>
+      <button class="wn-x" id="wnClose" aria-label="close" title="close (Esc)">✕</button>
+    </div>
+    <div class="wn-body" id="wnBody"></div>
+    <div class="wn-ft"><span id="wnFoot"></span>
+      <button id="wnMore" style="display:none">Show older releases</button></div>
+  </div>
+</div>
 <main>
   <!-- ============ WORKFLOW (rounds) ============ -->
   <section class="view" id="view-workflow">
@@ -1000,6 +1098,15 @@ details.acc.card > *:not(summary){margin-top:10px}
           <a href="#" class="small" style="color:var(--muted);align-self:center"
              onclick="showView('projects');return false">New project →</a>
         </form>
+        <div class="row" style="margin-top:10px;gap:8px">
+          <input type="text" id="filterValue"
+                 placeholder="exclusions: *.dev.example.com, test*, *-staging-*, */admin/*"
+                 style="flex:1;min-width:260px">
+          <button type="button" class="ghost" id="filterSave">Save exclusions</button>
+        </div>
+        <div class="small" id="filterHint" style="margin-top:6px;color:var(--faint)">
+          Wildcards are matched against the host, the URL and the path. Excluded entries are
+          dropped before any tool sees them.</div>
         <div class="small" id="scopeHint" style="margin-top:10px">
           Scope gates every phase — out-of-scope hosts are dropped before another tool sees
           them. Paste a list: commas, semicolons or spaces all separate entries, and several
@@ -1040,6 +1147,7 @@ details.acc.card > *:not(summary){margin-top:10px}
         <button data-sect="params">Parameters <b id="cntParams">0</b></button>
         <button data-sect="secrets">Secrets <b id="cntSecrets">0</b></button>
         <button data-sect="other">Other metadata <b id="cntOther">0</b></button>
+        <button data-sect="session">Session <b id="cntSession">·</b></button>
       </div>
     </div>
     <div id="sectCaptures">
@@ -1082,6 +1190,30 @@ details.acc.card > *:not(summary){margin-top:10px}
     </div>
     <div id="sectOther" class="sectpane" style="display:none">
       <table class="ftab" id="otherTable"></table>
+    </div>
+    <div id="sectSession" class="sectpane" style="display:none">
+      <p class="small" style="color:var(--faint);margin:0 0 12px">
+        Used by every tool that can carry headers — httpx, katana, nuclei, feroxbuster,
+        dirsearch, ffuf. Stored per project, mode 600, and <b>never read back in full</b>:
+        this page only ever shows a mask. Scope still applies.</p>
+      <div class="grid2">
+        <div class="field"><label for="sessCookie">Cookie header</label>
+          <input id="sessCookie" type="password" autocomplete="off"
+                 placeholder="session=…; csrf=…">
+          <div class="hintline" id="sessCookieNow">no cookie saved</div></div>
+        <div class="field"><label for="sessUA">User-Agent (optional)</label>
+          <input id="sessUA" placeholder="leave empty to keep the tool default">
+          <div class="hintline">tools that set their own UA override this one</div></div>
+      </div>
+      <div class="field" style="margin-top:10px"><label for="sessHeaders">Extra headers</label>
+        <textarea id="sessHeaders" rows="3"
+          placeholder="Authorization: Bearer …&#10;X-API-Key: …"></textarea>
+        <div class="hintline" id="sessHeadersNow">no headers saved</div></div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" id="sessSave">Save session</button>
+        <button class="danger" id="sessClear">Clear</button>
+        <span class="small" id="sessHint"></span>
+      </div>
     </div>
   </section>
 
@@ -1179,9 +1311,12 @@ details.acc.card > *:not(summary){margin-top:10px}
       <form class="card" id="projForm" style="display:none;margin-bottom:16px">
         <div class="grid2">
           <div class="field"><label for="npDomain">Target domain(s)</label>
-            <input id="npDomain" placeholder="example.com, *.other.io" autocomplete="off">
-            <div class="hintline">one or many, comma separated — each wildcard adds
-              domain + *.domain; the first is the project name</div></div>
+            <input id="npDomain" placeholder="example.com, *.other.io, 10.0.0.0/24, localhost:8080"
+                   autocomplete="off">
+            <div class="hintline">one or many, comma separated — a domain, <code>*.domain</code>,
+              <code>10.0.0.5</code>, <code>10.0.0.0/24</code>, <code>localhost</code>,
+              <code>127.0.0.1:8080</code> or <code>http://localhost:8080/</code>. A port is
+              kept and probed/port-scanned; the first entry names the project</div></div>
           <div class="field"><label for="npName">Label (optional)</label>
             <input id="npName" placeholder="client-a" autocomplete="off"></div>
           <div class="field"><label for="npScope">Extra scope (optional)</label>
@@ -1381,6 +1516,7 @@ details.acc.card > *:not(summary){margin-top:10px}
 
 <script>
 const $=s=>document.querySelector(s);
+const BUILD={version:'',built:''};
 const TOKEN=new URLSearchParams(location.search).get('token')||'';
 /* Works at / and behind a sub-path proxy (/reconx/): every API call is relative. */
 const BASE=(()=>{const p=location.pathname;return p.endsWith('/')?p:p.replace(/[^/]*$/,'')})();
@@ -1547,7 +1683,16 @@ function showView(v){
   if(v==='projects') loadProjects();
   if(v==='artifacts'&&state.eng) loadFiles();
   if(v==='notes') notesLoad();
-  if(v==='shots'){ shotsInit(); shotsLoad(false); findingsLoad(); }
+  if(v==='shots'){ shotsInit(); shotsLoad(false); findingsLoad();
+    // the Metadata tab opens on the section you left, not always on captures
+    let last='captures';
+    try{ last=localStorage.getItem('reconx.metasect')||'captures' }catch(e){}
+    metaSect(last);
+  }
+  restorePosition(v);
+  // views that render asynchronously are shorter at this point; restore again once the
+  // content is there, so the scroll offset is not clamped to the empty page
+  setTimeout(()=>restorePosition(v), 300);
   history.replaceState(null,'','#'+(v==='home'?'overview':v));
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>showView(b.dataset.view));
@@ -1612,8 +1757,12 @@ function wfToolCard(t){
     +'<div class="ft"><span class="wf-dot'+(t.installed?'':' off')+'"></span>'+wfEsc(bins)+'</div>'
     +(t.runnable
         ?'<button class="go" '+(running||(state.running||{}).busy?'disabled':'')
-          +' onclick="runTool(\'recon\',\''+wfEsc(t.key)+'\')">'+(running?'running…':'Run')+'</button>'
-        :(t.installed?'<span class="small" style="color:var(--faint)">via phase '+(t.phase||'')+'</span>':''))
+          +' title="'+wfEsc(t.recipe
+              ? 'run this tool on its own'
+              : 'run phase '+(t.phase||'?')+' with only this tool enabled')+'"'
+          +' onclick="runTool(\'recon\',\''+wfEsc(t.key)+'\','+(t.phase||0)+')">'
+          +(running?'running…':'Run')+'</button>'
+        :(t.installed?'<span class="small" style="color:var(--faint)">no binary</span>':''))
     +'</div>';
 }
 function wfAttackCard(t){
@@ -1631,14 +1780,15 @@ function wfAttackCard(t){
         :(t.installed?'<span class="small" style="color:var(--faint)">manual</span>':''))
     +'</div>';
 }
-async function runTool(kind, key){
+async function runTool(kind, key, phase){
   if(!state.eng){toast('pick a project first'); return;}
   const what = kind==='recon' ? 'recon tool' : 'attack tool';
   if(!confirm('Run the '+what+' "'+key+'" now on '+state.eng+'?\n\n'
+    +(phase?'It runs inside phase '+phase+' with only this tool enabled.\n\n':'')
     +'Scope is enforced server-side; only one job runs at a time.')) return;
   try{
     const d=await api('/api/tool/run',{method:'POST',headers:{'content-type':'application/json'},
-      body:JSON.stringify({eng:state.eng,tool:key,kind:kind})});
+      body:JSON.stringify({eng:state.eng,tool:key,kind:kind,phase:phase||null})});
     if(!d.ok){toast(d.message||'refused');return}
     toast(key+' started — watch it on the card and in the log');
     setTimeout(loadWorkflow,1200);
@@ -1686,7 +1836,11 @@ function renderWorkflow(d){
           :'')
       +'</div>'
       +'<div class="wf-why" id="'+id+'">'+wfEsc(r.why)+'</div>'
-      +'<div class="wf-tools">'+r.tools.map(wfToolCard).join('')+'</div>'
+      +'<div class="wf-tools">'+(r.tools.length?r.tools.map(wfToolCard).join('')
+          :'<div class="wf-empty">every tool in this phase is switched off — '
+            +'<a href="#" onclick="showView(\'settings\');return false">enable them in Settings → Plan</a></div>')
+      +(r.hidden_tools?('<div class="wf-hid">'+r.hidden_tools+' more switched off in Settings → Plan</div>'):'')
+      +'</div>'
       +'<div class="wf-count"><div class="cell"><b>'+(r.counter.value||0)+'</b><span>'+wfEsc(r.counter.label)+'</span></div>'
       +'<div class="wf-btns">'
       +'<button class="primary" onclick="runPhase('+r.phase+')">Scan — phase '+r.phase+'</button>'
@@ -1713,20 +1867,27 @@ function renderWorkflow(d){
 }
 
 /* ---------------- stats ---------------- */
+// [source, key, label, tone, tooltip] — "lines" counts an artifact, "rows" counts the
+// parsed table the Metadata tab shows. The tooltip says which, so the two can never
+// disagree silently: they are different measurements and now say so.
 const STAT_DEFS=[
-  ['subs_all.txt','Subdomains',''],
-  ['alive.txt','Live hosts',''],
-  ['urls_all.txt','URLs',''],
-  ['params.txt','Parameters',''],
-  ['secrets.txt','Secrets','warn'],
-  ['takeover_candidates.txt','Takeovers','warn'],
-  ['nuclei.txt','Scanner hits','hot'],
+  ['lines','subs_all.txt','Subdomains','','lines in subs_all.txt'],
+  ['lines','alive.txt','Live hosts','','lines in alive.txt'],
+  ['lines','urls_all.txt','URLs','','lines in urls_all.txt'],
+  ['rows','params','Parameters','','rows in Metadata → Parameters'],
+  ['rows','secrets','Secrets','warn','rows in Metadata → Secrets'],
+  ['lines','takeover_candidates.txt','Takeover candidates','warn',
+   'candidate CNAMEs in takeover_candidates.txt'],
+  ['lines','nuclei.txt','Scanner hits','hot','lines in nuclei.txt'],
 ];
+function statValue(src,key){
+  if(src==='rows'){ const f=state.findings||{}; return f[key]||0; }
+  const c=state.counts||{}; return c[key]||0;
+}
 function renderStats(){
-  const c=state.counts||{};
-  $('#stats').innerHTML=STAT_DEFS.map(([key,label,cls])=>{
-    const n=c[key]||0;
-    return `<div class="stat ${n?cls:'zero'}"><div class="n">${n.toLocaleString()}</div>
+  $('#stats').innerHTML=STAT_DEFS.map(([src,key,label,cls,tip])=>{
+    const n=statValue(src,key);
+    return `<div class="stat ${n?cls:'zero'}" title="${esc(tip)}"><div class="n">${n.toLocaleString()}</div>
       <div class="l">${label}</div></div>`;
   }).join('');
 }
@@ -1830,16 +1991,28 @@ async function shotDelete(name, ev){
 
 /* ---- Metadata sections: captures (above) plus parameters, secrets, other ------ */
 const findState={params:[],paramCats:{},paramFilter:'',secrets:[],secretCats:{},secretFilter:'',
-  other:[],sect:'captures',loaded:false};
-async function findingsLoad(){
-  const d=await api('/api/findings?eng='+encodeURIComponent(state.eng||''));
-  if(!d||!d.ok) return;
+  other:[],sect:'captures',loaded:false,loadedFor:'',error:''};
+// One load per engagement, and a failure says why instead of leaving three zeros on screen.
+async function findingsLoad(force){
+  if(!state.eng) return;                 // the first state poll sets it; then this runs
+  if(!force && findState.loadedFor===state.eng && !findState.error) return;
+  const who=state.eng;                       // a late reply for a project you left is noise
+  let d;
+  try{ d=await api('/api/findings?eng='+encodeURIComponent(who)); }
+  catch(e){
+    if(state.eng!==who) return;
+    findStateError((e&&e.message)||String(e)||'request failed'); return;
+  }
+  if(state.eng!==who) return;
+  if(!d||!d.ok){
+    findStateError((d&&(d.message||d.error))||'the server returned no data'); return;
+  }
+  findState.error=''; findState.loadedFor=state.eng; findState.loaded=true;
+  try{ findState.countsAtLoad=JSON.stringify(state.counts||{}); }catch(e){}
   findState.params=d.params||[]; findState.paramCats=d.param_categories||{};
   findState.secrets=d.secrets||[]; findState.secretCats=d.secret_categories||{};
-  findState.other=d.other||[]; findState.loaded=true;
-  document.getElementById('cntParams').textContent=(d.counts&&d.counts.params)||0;
-  document.getElementById('cntSecrets').textContent=(d.counts&&d.counts.secrets)||0;
-  document.getElementById('cntOther').textContent=(d.counts&&d.counts.other)||0;
+  findState.other=d.other||[];
+  findState.counts=d.counts||{};
   findingsRender();
 }
 function findingCats(box,cats,current,onPick){
@@ -1849,7 +2022,28 @@ function findingCats(box,cats,current,onPick){
     .map(([k,l,n])=>`<button class="catchip${current===k?' on':''}" data-cat="${esc(k)}">${esc(l)} <b>${n}</b></button>`).join('');
   box.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>onPick(b.dataset.cat||''));
 }
+// A failed load must not leave the previous project's rows on screen looking current.
+function findStateError(message){
+  findState.error=message||'request failed';
+  findState.params=[]; findState.secrets=[]; findState.other=[];
+  findState.paramCats={}; findState.secretCats={};
+  findingsRender();
+}
+function findingsErrorRow(cols,fallback){
+  if(!findState.error) return null;
+  return `<tr><td colspan="${cols}" class="small" style="color:var(--warn)">
+    could not load metadata — ${esc(findState.error)}
+    <button class="btn xs" id="findRetry" style="margin-left:8px">Retry</button></td></tr>`;
+}
 function findingsRender(){
+  const errRow=(cols,empty)=>findingsErrorRow(cols)||empty;
+  const c=findState.counts||{};
+  const chip=(id,n)=>document.getElementById(id).textContent=findState.error?'—':(n||0);
+  chip('cntParams',c.params); chip('cntSecrets',c.secrets); chip('cntOther',c.other);
+  if(findState.error) setTimeout(()=>{
+    const b=document.getElementById('findRetry');
+    if(b) b.onclick=()=>{findState.loadedFor='';findingsLoad(true);};
+  },0);
   // parameters
   const pq=findState.paramFilter.toLowerCase();
   const prows=findState.params.filter(r=>!pq||
@@ -1861,7 +2055,7 @@ function findingsRender(){
     (prows.length?prows.slice(0,400).map(r=>`<tr><td class="mono">${esc(r.url)}</td>
       <td>${r.names.map(n=>`<span class="chip-s">${esc(n)}</span>`).join(' ')||'—'}</td>
       <td class="small">${esc((r.sources||[]).join(', '))}</td></tr>`).join('')
-     :'<tr><td colspan="3" class="small" style="color:var(--faint)">no parameterised endpoints yet — run phase 7</td></tr>')+
+     :errRow(3,'<tr><td colspan="3" class="small" style="color:var(--faint)">no parameterised endpoints yet — run phase 4</td></tr>'))+
     '</tbody>';
   // secrets
   const sq=findState.secretFilter.toLowerCase();
@@ -1874,34 +2068,129 @@ function findingsRender(){
     (srows.length?srows.slice(0,400).map(r=>`<tr><td>${esc(r.rule)}</td>
       <td class="mono small">${esc(r.source)}</td><td class="mono">${esc(r.value)}</td>
       <td><span class="chip-s ${r.severity==='critical'?'s5':r.severity==='high'?'s4':''}">${esc(r.severity)}</span></td></tr>`).join('')
-     :'<tr><td colspan="4" class="small" style="color:var(--faint)">no secrets found yet — run phase 8</td></tr>')+
+     :errRow(4,'<tr><td colspan="4" class="small" style="color:var(--faint)">no secrets found yet — run phase 5</td></tr>'))+
     '</tbody>';
   // other
   document.getElementById('otherTable').innerHTML=
     '<thead><tr><th>Artifact</th><th>What it is</th><th>Phase</th><th>Lines</th><th>Size</th></tr></thead><tbody>'+
-    (findState.other.length?findState.other.map(r=>`<tr><td class="mono">${esc(r.artifact)}</td>
+    (findState.other.length?findState.other.map(r=>`<tr class="art-row" data-art="${esc(r.artifact)}"
+        title="open ${esc(r.artifact)} in Artifacts">
+      <td class="mono art-link">${r.relevant?'<span class="star">★</span> ':''}${esc(r.artifact)}</td>
       <td class="small">${esc(r.note)}</td><td>${r.phase??'—'}</td>
       <td>${(r.lines||0).toLocaleString()}</td><td class="small">${sizeFmt(r.bytes)}</td></tr>`).join('')
-     :'<tr><td colspan="5" class="small" style="color:var(--faint)">nothing yet</td></tr>')+
+     :errRow(5,'<tr><td colspan="5" class="small" style="color:var(--faint)">nothing yet — run a phase</td></tr>'))+
     '</tbody>';
+}
+document.addEventListener('click',e=>{
+  const row=e.target.closest&&e.target.closest('[data-art]');
+  if(row) gotoArtifact(row.dataset.art);
+});
+/* Metadata → the artifact it names, opened in the Artifacts view */
+async function gotoArtifact(name){
+  if(!name) return;
+  showView('artifacts');
+  try{location.hash='artifacts'}catch(e){}
+  if(!state.arts.some(a=>a.name===name)){
+    try{ await loadArtifacts(); }catch(e){}
+  }
+  await preview(name);
+  document.querySelectorAll('#files .file').forEach(
+    f=>f.classList.toggle('sel', f.dataset.f===name));
+  const row=[...document.querySelectorAll('#files .file')].find(f=>f.dataset.f===name);
+  if(row){
+    row.scrollIntoView({block:'center',behavior:'smooth'});
+    row.classList.add('flash');
+    setTimeout(()=>row.classList.remove('flash'),1700);
+  } else {
+    toast(name+' is not in this project any more','err');
+  }
 }
 function sizeFmt(b){b=b||0;const u=['B','KB','MB','GB'];let i=0;while(b>=1024&&i<u.length-1){b/=1024;i++;}
   return (i?b.toFixed(1):b)+' '+u[i];}
 function metaSect(which){
   findState.sect=which;
+  try{localStorage.setItem('reconx.metasect',which)}catch(e){}
+  savePosition('shots',window.scrollY);
   document.querySelectorAll('#metaSect button').forEach(b=>b.classList.toggle('on',b.dataset.sect===which));
   for(const [sect,id] of [['captures','sectCaptures'],['params','sectParams'],
-                          ['secrets','sectSecrets'],['other','sectOther']]){
+                          ['secrets','sectSecrets'],['other','sectOther'],
+                          ['session','sectSession']]){
     const el=document.getElementById(id);
     if(el) el.style.display = sect===which?'':'none';
   }
-  if(which!=='captures'&&!findState.loaded) findingsLoad();
+  if(which==='session') sessLoad();
+  if(which!=='captures'&&which!=='session') findingsLoad();
 }
 document.querySelectorAll('#metaSect button').forEach(b=>b.onclick=()=>metaSect(b.dataset.sect));
 const _pq=document.getElementById('paramQ');
 if(_pq) _pq.oninput=()=>{findState.paramFilter=_pq.value;findingsRender();};
 const _sq=document.getElementById('secretQ');
 if(_sq) _sq.oninput=()=>{findState.secretFilter=_sq.value;findingsRender();};
+
+
+
+async function filtersLoad(){
+  if(!state.eng) return;
+  const d=await api('/api/filters?eng='+encodeURIComponent(state.eng));
+  if(!d||!d.ok) return;
+  const box=document.getElementById('filterValue');
+  if(box&&!box.dataset.touched) box.value=(d.patterns||[]).join(', ');
+  const hint=document.getElementById('filterHint');
+  if(hint) hint.textContent=d.patterns&&d.patterns.length
+    ?(d.summary+' — excluded entries never reach a tool')
+    :'No exclusions. Wildcards are matched against host, URL and path.';
+}
+document.getElementById('filterSave')?.addEventListener('click',async()=>{
+  if(!state.eng){toast('pick a project first');return}
+  const raw=document.getElementById('filterValue').value;
+  const d=await api('/api/filters',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({eng:state.eng,patterns:raw})});
+  if(!d||!d.ok){toast((d&&d.message)||'could not save');return}
+  document.getElementById('filterValue').dataset.touched='1';
+  toast(d.patterns.length?('Excluding '+d.patterns.length+' pattern(s)'):'Exclusions cleared');
+  filtersLoad();
+});
+const _fb=document.getElementById('filterValue');
+if(_fb) _fb.addEventListener('input',()=>{_fb.dataset.touched='1'});
+
+async function sessLoad(){
+  if(!state.eng) return;
+  const d=await api('/api/session?eng='+encodeURIComponent(state.eng));
+  if(!d||!d.ok) return;
+  const badge=document.getElementById('cntSession');
+  if(badge) badge.textContent=d.active?'on':'off';
+  const c=document.getElementById('sessCookieNow');
+  if(c) c.textContent=d.cookies?('saved: '+d.cookies):'no cookie saved';
+  const h=document.getElementById('sessHeadersNow');
+  if(h) h.textContent=d.header_names&&d.header_names.length
+    ?('saved: '+d.header_names.join(', ')):'no headers saved';
+  const ua=document.getElementById('sessUA');
+  if(ua&&!ua.dataset.touched) ua.value=d.user_agent||'';
+}
+document.getElementById('sessSave')?.addEventListener('click',async()=>{
+  const hint=document.getElementById('sessHint');
+  if(!state.eng){hint.textContent='pick a project first';return}
+  const cookies=document.getElementById('sessCookie').value.trim();
+  const headers=document.getElementById('sessHeaders').value.split('\n').filter(Boolean);
+  const user_agent=document.getElementById('sessUA').value.trim();
+  if(!cookies&&!headers.length&&!user_agent){hint.textContent='nothing to save';return}
+  const d=await api('/api/session',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({eng:state.eng,cookies,headers,user_agent})});
+  if(!d||!d.ok){hint.textContent=(d&&d.message)||'could not save';return}
+  document.getElementById('sessCookie').value='';
+  document.getElementById('sessHeaders').value='';
+  hint.textContent='saved — later phases will scan signed in';
+  sessLoad();
+});
+document.getElementById('sessClear')?.addEventListener('click',async()=>{
+  if(!confirm('Clear this project\'s session? Scans go back to anonymous.')) return;
+  await api('/api/session',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({eng:state.eng,clear:true})});
+  document.getElementById('sessHint').textContent='cleared';
+  sessLoad();
+});
+const _ua=document.getElementById('sessUA');
+if(_ua) _ua.addEventListener('input',()=>{_ua.dataset.touched='1'});
 
 async function shotsLoad(more){
   if(!state.eng){document.getElementById('shotsGrid').innerHTML='<div class="small">no engagement selected</div>';return;}
@@ -2160,8 +2449,7 @@ function renderPhases(phases){
       ?'<span class="rounds-note" title="'+esc(rounds.map(r=>'Round '+r.round).join(', '))+'">'
         +'+'+(rounds.length-1)+' round'+(rounds.length>2?'s':'')+'</span>':'';
     return `<div class="phase ${gated?'gated':''}" id="phase-${p.id}">
-      <div class="top"><span class="num">${String(p.id).padStart(2,'0')}</span>
-        <span class="rno-chip">${esc(label)}</span>${extra}</div>
+      <div class="top"><span class="rno-chip">${esc(label)}</span>${extra}</div>
       <div class="name">${esc(title)}</div>
       <div class="desc">${esc(p.name)}${p.desc?' — '+esc(p.desc):''}</div>
       ${toolStatesRow(st,p.tools)}
@@ -2231,6 +2519,20 @@ $('#btn-all').onclick=()=>{
     +'can take a long time on a real target — you can press Stop at any point.')) return;
   runPhases(phasesCache.map(p=>p.id),true);
 };
+
+
+/* ---- remember where you were: view, scroll position and Metadata section -------- */
+const POS_KEY='reconx.pos';
+function savedPositions(){ try{return JSON.parse(localStorage.getItem(POS_KEY)||'{}')}catch(e){return{}} }
+function savePosition(view,scroll){
+  const all=savedPositions(); all[view]=scroll;
+  try{localStorage.setItem(POS_KEY,JSON.stringify(all))}catch(e){}
+}
+function restorePosition(view){
+  const y=(savedPositions()||{})[view];
+  if(typeof y==='number'&&y>0) requestAnimationFrame(()=>window.scrollTo(0,y));
+}
+window.addEventListener('scroll',()=>{ if(state.view) savePosition(state.view,window.scrollY); },{passive:true});
 
 /* ---------------- log ---------------- */
 const seenLog=new Set();
@@ -2400,19 +2702,30 @@ async function loadFiles(){
   });
   const phaseNames=Object.fromEntries(state.arts.map(f=>[String(f.phase),f.phase_label]));
   $('#artCount').textContent=`${state.arts.length} files · ${phaseKeys.length} phase${phaseKeys.length===1?'':'s'}`;
-  $('#files').innerHTML=state.arts.length?phaseKeys.map(key=>{
+  const rel=d.relevant||[];
+  const relGroup=rel.length?`<div class="art-group rel">
+      <div class="art-gh"><span class="nm">★ Relevant — read these first</span>
+        <span class="cnt">${rel.length}</span></div>
+      ${rel.map(f=>`
+        <div class="file rel${f.name===state.previewName?' sel':''}" data-f="${esc(f.name)}" title="${esc(f.why||'')}">
+          <span class="star">★</span>
+          <span class="nm">${esc(f.name)}</span>
+          <span class="why">${esc(f.why||'')}</span>
+          <span class="cnt">${(f.lines!=null?f.lines.toLocaleString():f.size+' B')}</span>
+        </div>`).join('')}
+    </div>`:'';
+  $('#files').innerHTML=state.arts.length?relGroup+phaseKeys.map(key=>{
     const group=byPhase[key];
     const rounds=(phasesCache||[]).find(p=>String(p.id)===key);
     const title=group.label;
     return `<div class="art-group">
       <div class="art-gh" data-g="${key}">
-        <span class="num">${key==='0'?'—':String(key).padStart(2,'0')}</span>
         <span class="nm">${esc(title.replace(/^Phase \d+ — /,''))}</span>
         ${rounds?`<span class="rno">${(rounds.rounds||[]).map(r=>'R'+r.round).join(' ')}</span>`:''}
         <span class="cnt">${group.items.length}</span>
       </div>
       ${group.items.map(f=>`
-        <div class="file" data-f="${esc(f.name)}" title="${esc(f.phase_label||'')}">
+        <div class="file${f.name===state.previewName?' sel':''}" data-f="${esc(f.name)}" title="${esc(f.phase_label||'')}">
           <span class="nm">${esc(f.name)}</span>
           <span class="cnt">${(f.lines!=null?f.lines.toLocaleString():f.size+' B')}</span>
         </div>`).join('')}
@@ -2430,6 +2743,7 @@ async function loadFiles(){
     .map(f=>`<option value="${esc(f.name)}">${esc(f.name)} (${f.lines!=null?f.lines:f.size})</option>`).join('');
 }
 async function preview(name){
+  state.previewName=name;
   document.querySelectorAll('.file').forEach(f=>f.classList.toggle('sel',f.dataset.f===name));
   const d=await api(`/api/artifact?eng=${encodeURIComponent(state.eng)}&name=${encodeURIComponent(name)}`);
   const art=state.arts.find(a=>a.name===name)||{};
@@ -2719,6 +3033,7 @@ $('#openReg').onchange=async e=>{
 /* ---------------- scope ---------------- */
 const KIND_LABEL={wildcard:'wildcard',subdomain:'subdomain',cidr:'ip range'};
 async function loadScope(){
+  filtersLoad();
   if(!state.eng){$('#scopeChips').innerHTML='<span class="small">No engagement yet — create one below.</span>';return}
   try{
     const d=await api('/api/scope?eng='+encodeURIComponent(state.eng));
@@ -2769,6 +3084,12 @@ async function loadProfileChoice(){
     if(!sel) return;
     sel.value=(d.settings.ratelimit.profile)||'auto';
     sel.disabled=!d.admin;
+    const autoOpt=[...sel.options].find(o=>o.value==='auto');
+    if(autoOpt) autoOpt.textContent = d.effective_profile
+      ? `auto (${d.effective_profile})` : 'auto';
+    sel.title = d.effective_profile
+      ? `saved: ${d.requested_profile||'auto'} — this host runs ${d.effective_profile}`
+      : sel.title;
     sel.title=d.admin
       ? 'governor profile: auto derives from cores/RAM; light, normal and aggressive are fixed budgets'
       : 'admin sets the host-wide profile';
@@ -3193,17 +3514,91 @@ async function loadCapture(){
   root.innerHTML=h;
 }
 
+
+/* ---------------- what's new (click the version) ---------------- */
+const wnState={open:false, n:1, loaded:false, restoreFocus:null};
+function wnOpen(){
+  const overlay=document.getElementById('wnOverlay');
+  if(!overlay) return;
+  wnState.restoreFocus=document.activeElement;
+  overlay.hidden=false; wnState.open=true;
+  const panel=overlay.querySelector('.wn-panel'); if(panel) panel.focus();
+  document.addEventListener('keydown', wnKeys, true);
+  if(!wnState.loaded) wnLoad(wnState.n);
+}
+function wnClose(){
+  const overlay=document.getElementById('wnOverlay');
+  if(!overlay || overlay.hidden) return;
+  overlay.hidden=true; wnState.open=false;
+  document.removeEventListener('keydown', wnKeys, true);
+  // focus goes back to the trigger, always: document.body has a focus() too, and landing
+  // there leaves the keyboard user nowhere
+  const back=document.getElementById('ver');
+  if(back && back.focus) try{back.focus()}catch(e){}
+}
+function wnKeys(e){
+  if(e.key==='Escape'){ e.stopPropagation(); wnClose(); }
+}
+async function wnLoad(n){
+  const body=document.getElementById('wnBody');
+  body.innerHTML='<p style="color:var(--faint)">loading…</p>';
+  let d;
+  try{ d=await api('/api/whatsnew?n='+(n||1)); }
+  catch(e){ body.innerHTML='<p style="color:var(--warn)">could not load the notes — '+esc(String(e.message||e))+'</p>'; return; }
+  if(!d || !d.ok){ body.innerHTML='<p style="color:var(--warn)">could not load the notes</p>'; return; }
+  wnState.loaded=true; wnState.n=n||1;
+  document.getElementById('wnTag').textContent='v'+(d.current||BUILD.version||'');
+  body.innerHTML=(d.html||[]).map(entry=>
+      '<h3>'+esc(entry.version)+' — '+esc(entry.title||'')+'</h3>'+(entry.html||'')).join('')
+    +((d.intro_html&&wnState.n===1)?('<h4>How to update</h4>'+d.intro_html):'');
+  body.scrollTop=0;
+  const foot=document.getElementById('wnFoot');
+  foot.textContent = d.older ? (d.older+' older release(s)') : 'newest release';
+  const more=document.getElementById('wnMore');
+  more.style.display = d.older ? '' : 'none';
+  more.textContent = 'Show older releases';
+}
+document.getElementById('wnMore')?.addEventListener('click',()=>{
+  wnLoad((wnState.n||1)+3);
+});
+document.getElementById('wnClose')?.addEventListener('click', wnClose);
+document.getElementById('wnOverlay')?.addEventListener('mousedown',(e)=>{
+  // the backdrop closes it; a click inside the panel does not
+  if(e.target===document.getElementById('wnOverlay')) wnClose();
+});
+(function bindVersion(){
+  const v=document.getElementById('ver');
+  if(!v) return;
+  v.addEventListener('click', wnOpen);
+  v.addEventListener('keydown',(e)=>{
+    if(e.key==='Enter'||e.key===' '){ e.preventDefault(); wnOpen(); }
+  });
+})();
+
 /* ---------------- refresh loop ---------------- */
 let lastSeq=0, phasesCache=[];
 let wasBusy=false;   // used to re-render the Workflow view on the busy→idle edge
 async function refresh(first){
   let s;
+  if(first && !BUILD.version){
+    try{ const ping=await api('/api/ping'); BUILD.version=ping.version||''; BUILD.built=ping.built||'';
+      const v=document.querySelector('#ver'); if(v) v.dataset.version=BUILD.version; }catch(e){}
+  }
   try{ s=await api('/api/state?since='+(first?0:lastSeq)
       +(state.eng?'&eng='+encodeURIComponent(state.eng):'')); }catch(e){ return }
   lastSeq=s.manager.seq||0;
   state.eng=s.selected||state.eng;
   state.statuses=s.statuses||{};
   state.counts=s.counts||{};
+  state.findings=s.findings||{};
+  // an open Metadata tab follows the run: a new engagement or a rewritten artifact reloads it
+  const metaPane=document.getElementById('view-shots');
+  if(metaPane && metaPane.classList.contains('on') && state.eng){
+    const sig=JSON.stringify(state.counts);
+    if(findState.loadedFor!==state.eng || (findState.countsAtLoad && findState.countsAtLoad!==sig)){
+      findingsLoad(true);
+    }
+  }
   phasesCache=s.phases||[];
   const cur=s.manager&&s.manager.current;
   state.attackRunning=(cur&&cur.kind==='attack')?cur.tool:'';
@@ -3215,11 +3610,28 @@ async function refresh(first){
   }
   $('#engPill').innerHTML=state.eng?`<b>${esc(s.domain||state.eng)}</b>`:'no engagement';
   const g=s.gov;
-  $('#govPill').innerHTML=`<b>${esc(g.profile)}</b> · ${g.jobs} job${g.jobs>1?'s':''} · ${g.max_rss_mb} MB`;
-  $('#govPill').title=`nice ${g.nice} · ionice ${g.ionice_class} · ffuf -t ${g.knobs.ffuf_threads} · `
+  const requested=g.requested||'auto';
+  // one source of truth: the pill shows the governor that is actually in force, and names
+  // the setting when it differs ("auto → light")
+  const label=(requested!==g.profile)?`${esc(requested)} → <b>${esc(g.profile)}</b>`
+                                      :`<b>${esc(g.profile)}</b>`;
+  $('#govPill').innerHTML=`${label} · ${g.jobs} job${g.jobs>1?'s':''} · ${g.max_rss_mb} MB`;
+  $('#govPill').dataset.auto=(requested!==g.profile)?'1':'0';
+  // keep the selector in step with the setting the pill is reporting, unless the user is
+  // operating it right now
+  const sel=$('#profSel');
+  if(sel && document.activeElement!==sel && sel.value!==requested){ sel.value=requested; }
+  if(sel){ const ao=[...sel.options].find(o=>o.value==='auto');
+    if(ao) ao.textContent=`auto (${g.profile})`; }
+  $('#govPill').title=(requested!==g.profile
+      ?`setting: ${requested} — this host resolves to ${g.profile} (cores/RAM or saved overrides)\n`
+      :`setting: ${requested}\n`)
+    +`nice ${g.nice} · ionice ${g.ionice_class} · ffuf -t ${g.knobs.ffuf_threads} · `
     +`httpx ${g.knobs.httpx_threads} · nuclei -rl ${g.knobs.nuclei_rate} · load ${(s.load.loadavg||[]).join(' ')}`;
   $('#logSub').textContent=s.manager.busy?'running…':'idle';
-  $('#ver').textContent=phasesCache.length+' phases';
+  // the brand line carries the version too: "v0.34.0 · 14 phases"
+  $('#ver').textContent=`v${BUILD.version||'?'} · ${phasesCache.length} phases`;
+  $('#ver').title=`reconx ${BUILD.version||''}${BUILD.built?' · '+BUILD.built:''} — ${phasesCache.length} phases, ${phasesCache.reduce((n,p)=>n+(p.tools||[]).length,0)} tools`;
   renderStats(); renderPhases(phasesCache);
   if(first){ await loadMe(); await loadProfileChoice(); }
   if(first) await loadScope();
@@ -3747,7 +4159,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             # No auth on purpose: the extension must be able to prove the server URL is
             # reachable before blaming the API key for everything.
-            return self._json({"ok": True, "service": "reconx", "version": __version__})
+            return self._json({"ok": True, "service": "reconx", "version": __version__,
+                               "phase_count": len(phases_mod.PHASES)})
 
         user = self._gate(qs, api=path.startswith("/api/"))
         if user is None:
@@ -3765,13 +4178,50 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/plan":
             return self._json({"ok": True, **plan_mod.summary(),
                                "plan": plan_mod.load()})
+        if path == "/api/filters":
+            eng = _selected_eng(self.base, qs.get("eng", [""])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            from . import filters as filters_mod
+            patterns = filters_mod.load(Path(eng.artifacts) / filters_mod.FILTER_FILE)
+            return self._json({"ok": True, "patterns": patterns,
+                               "summary": filters_mod.summary(patterns)})
+        if path == "/api/session":
+            eng = _selected_eng(self.base, qs.get("eng", [""])[0],
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            from . import sessions as sessions_mod
+            return self._json({"ok": True, **sessions_mod.for_display(eng),
+                               "eng": eng.name})
+        if path == "/api/whatsnew":
+            from . import whatsnew as whatsnew_mod
+
+            count = 1
+            try:
+                count = max(1, min(20, int(qs.get("n", ["1"])[0])))
+            except (TypeError, ValueError):
+                count = 1
+            entries = whatsnew_mod.sections(whatsnew_mod.read())
+            latest = whatsnew_mod.latest(count)
+            return self._json({
+                "ok": True, "current": __version__,
+                "entries": latest,
+                "older": max(0, len(entries) - len(latest)),
+                # pre-rendered so the panel needs no markdown parser of its own
+                "html": [{"version": e["version"], "title": e["title"],
+                          "html": whatsnew_mod.render_markdown(e["body"])} for e in latest],
+                "intro_html": whatsnew_mod.render_markdown(whatsnew_mod.intro()),
+            })
+
         if path == "/api/findings":
             from . import findings as findings_mod
             eng = _selected_eng(self.base, qs.get("eng", [""])[0],
                                 owner=user.get("owner") or user["username"])
             if not eng:
                 return self._json({"ok": False, "message": "no engagement"}, 404)
-            data = findings_mod.summary(eng)
+            data = findings_mod.summary_cached(eng)
             kind = (qs.get("kind", [""])[0] or "").lower()
             if kind in ("secrets", "params", "other"):
                 data = {"ok": True, "kind": kind, "rows": data[kind],
@@ -3915,6 +4365,8 @@ class Handler(BaseHTTPRequestHandler):
                     files.append(entry)
             files.sort(key=lambda f: (f["phase"] if f["phase"] is not None else 99, f["name"]))
             return self._json({"files": files[:400],
+                               "relevant": catalog_mod.relevant(files),
+                               "relevant_names": [f["name"] for f in catalog_mod.relevant(files)],
                                "groups": catalog_mod.grouped([f["name"] for f in files[:400]]),
                                "phases": {str(n): phases_mod.PHASES[n]["name"]
                                           for n in sorted(phases_mod.PHASES)}})
@@ -3961,10 +4413,12 @@ class Handler(BaseHTTPRequestHandler):
             public = mine.public()
             public["ratelimit"] = host.ratelimit()      # limits are host policy
             owner = user.get("owner") or user["username"]
+            preview = engine.governor_preview(host.preferred_profile(), host.preferred_jobs())
             return self._json({
                 "settings": public,
-                "governor": engine.governor_preview(host.preferred_profile(),
-                                                    host.preferred_jobs()),
+                "governor": preview,
+                "effective_profile": preview.get("profile"),
+                "requested_profile": host.ratelimit().get("profile") or "auto",
                 "admin": user.get("role") == "admin",
                 "account": owner,
                 "scope": "host" if owner in settings_mod.LOCAL_OWNERS else "account",
@@ -4030,7 +4484,8 @@ class Handler(BaseHTTPRequestHandler):
                          "/api/projects/archive", "/api/ask", "/api/skill/install",
                          "/api/ingest", "/api/attack/run", "/api/tool/run", "/api/install",
                          "/api/notes/save", "/api/notes/delete", "/api/notes/preview",
-                         "/api/plan", "/api/plan/reset", "/api/shot/delete",
+                         "/api/plan", "/api/plan/reset", "/api/shot/delete", "/api/session",
+                         "/api/filters",
                          "/api/wordlists"}
         if path in write_actions and not self._csrf_ok(self._row):
             return self._json({"ok": False, "message": "missing or invalid CSRF token"}, 403)
@@ -4262,6 +4717,44 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "html": notes_mod.render(str(body.get("body") or ""))})
         if path == "/api/engagement":
             return self._handle_new_engagement(body, user)
+        if path == "/api/filters":
+            eng = _selected_eng(self.base, body.get("eng"),
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            from . import filters as filters_mod
+            saved = filters_mod.save(Path(eng.artifacts) / filters_mod.FILTER_FILE,
+                                     body.get("patterns") or [])
+            self.auth.audit("filters_set", user["username"], self._client_ip(),
+                            eng=eng.name, count=len(saved))
+            return self._json({"ok": True, "patterns": saved,
+                               "summary": filters_mod.summary(saved)})
+
+        if path == "/api/session":
+            eng = _selected_eng(self.base, body.get("eng"),
+                                owner=user.get("owner") or user["username"])
+            if not eng:
+                return self._json({"ok": False, "message": "no engagement"}, 404)
+            from . import sessions as sessions_mod
+            if body.get("clear"):
+                sessions_mod.clear(eng)
+                self.auth.audit("session_clear", user["username"], self._client_ip(),
+                                eng=eng.name)
+                return self._json({"ok": True, **sessions_mod.for_display(eng)})
+            try:
+                sessions_mod.save(eng, cookies=body.get("cookies") or "",
+                                  headers=body.get("headers") or [],
+                                  user_agent=body.get("user_agent") or "")
+            except sessions_mod.SessionError as exc:
+                return self._json({"ok": False, "message": str(exc)}, 400)
+            display = sessions_mod.for_display(eng)
+            # the audit line records names only: an authenticated session is a credential
+            self.auth.audit("session_set", user["username"], self._client_ip(),
+                            eng=eng.name, headers=display["header_names"],
+                            cookies=bool(body.get("cookies")),
+                            user_agent=bool(body.get("user_agent")))
+            return self._json({"ok": True, **display})
+
         if path == "/api/scope":
             return self._handle_scope(body, user)
         if path == "/api/scope/remove":
@@ -4335,9 +4828,11 @@ class Handler(BaseHTTPRequestHandler):
 
         self.auth.audit("run", user["username"], self._client_ip(), eng=eng.name,
                         phases=sorted(numbers), active=active)
+        cfg = settings_mod.load()
         ok, message = MANAGER.start(
-            eng, sorted(numbers), profile=body.get("profile") or self.profile,
-            jobs=body.get("jobs") or self.jobs, deep=bool(body.get("deep")),
+            eng, sorted(numbers),
+            profile=body.get("profile") or cfg.preferred_profile(),
+            jobs=body.get("jobs") or cfg.preferred_jobs(), deep=bool(body.get("deep")),
             active=active, inject=bool(body.get("inject")),
             username=user["username"],
         )
@@ -4362,17 +4857,17 @@ class Handler(BaseHTTPRequestHandler):
         rejected += scope_rejected
         accepted += [e for e in scope_accepted if e not in accepted]
 
-        domains = [(k, h) for k, h in accepted if k != "cidr"]
-        if not domains:
+        if not accepted:
             return self._json({"ok": False,
-                               "message": "start the engagement with a domain or wildcard "
-                                          "(a CIDR is scope, not a project)"}, 400)
-        kind, host = domains[0]
+                               "message": "nothing usable as a target"
+                                          + (f" (ignored: {', '.join(rejected[:4])})"
+                                             if rejected else "")}, 400)
+        kind, host = accepted[0]
         # keep the wildcard marker for the same reason the CLI does
         extras = [(f"*.{h}" if k == "wildcard" else h)
-                  for k, h in accepted if (k, h) != (kind, host)]
+                  for k, h in accepted[1:] if (k, h) != (kind, host)]
         try:
-            eng = Engagement.create(host, self.base, body.get("name") or None, extras,
+            eng = Engagement.create(raw or host, self.base, body.get("name") or None, extras,
                                     owner=user.get("owner") or user["username"])
         except ValueError as exc:
             return self._json({"ok": False, "message": str(exc)}, 400)
@@ -4529,7 +5024,13 @@ class Handler(BaseHTTPRequestHandler):
     def _state(self, since: int, eng_slug: str | None, owner: str | None = None) -> dict:
         eng = _selected_eng(self.base, eng_slug, owner=owner)
         statuses = eng.meta.get("phases", {}) if eng else {}
-        gov = Governor.auto(self.profile, self.jobs)
+        # Read the profile from settings *now*, not from the value the server started
+        # with: after a change in Settings the header pill kept showing the old profile
+        # while the selector showed the new one.
+        cfg = settings_mod.load()
+        requested = (cfg.ratelimit() or {}).get("profile") or "auto"
+        gov = Governor.auto(cfg.preferred_profile(), cfg.preferred_jobs(),
+                            overrides=cfg.governor_overrides())
         snapshot = MANAGER.snapshot(since)
         if not snapshot["events"] and eng and since == 0:
             # Replay the on-disk log only for a fresh page; the client also
@@ -4538,7 +5039,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "host": {"os": os.uname().sysname + " " + os.uname().release,
                      "cores": os.cpu_count()},
-            "gov": gov.describe(),
+            "gov": {**gov.describe(), "requested": requested},
             "load": current_load(),
             "engagements": [row for row in Engagement.list_all(self.base)
                             if owner is None or (row.get("owner") or "local") == owner.lower()],
@@ -4550,9 +5051,22 @@ class Handler(BaseHTTPRequestHandler):
             "phases": _phases_in_workflow_order(),
             "statuses": statuses,
             "counts": eng.counts() if eng else {},
+            # parsed-row counts, so the overview strip and the Metadata chips cannot disagree
+            "findings": (findings_summary_counts(eng) if eng else
+                         {"params": 0, "secrets": 0, "other": 0}),
             "manager": snapshot,
             "running": _running_info(snapshot),
         }
+
+
+def findings_summary_counts(eng) -> dict:
+    """Parsed-row counters for the state payload; a parse error must not kill the poll."""
+    try:
+        from . import findings as findings_mod
+
+        return findings_mod.counts_cached(eng)
+    except Exception:                                   # noqa: BLE001 - never fatal
+        return {"params": 0, "secrets": 0, "other": 0}
 
 
 def _phases_in_workflow_order() -> list[dict]:

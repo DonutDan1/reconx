@@ -11,7 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, engine, phases as phases_mod, registry, report as report_mod, wordlists
+from . import __version__, engine, phases as phases_mod, plan as plan_mod, registry
+from . import report as report_mod, wordlists
 from .governor import PROFILES, Governor, current_load
 from .runner import count_lines
 from .state import Engagement, env_base, slugify
@@ -447,21 +448,22 @@ def cmd_init(args) -> int:
 
     base = _engagements_dir()
     raw = args.domain if isinstance(args.domain, list) else [args.domain]
+    primary_text = str(raw[0]).strip() if raw else ""
     entries = list(raw) + list(args.scope or [])
     accepted, rejected = scope_mod.parse_many(entries)
-    domains = [(k, h) for k, h in accepted if k != "cidr"]
-    if not domains:
-        _out("error: start with a domain or wildcard (a CIDR is scope, not a project)")
+    if not accepted:
+        _out("error: nothing usable as a target" +
+             (f" (ignored: {', '.join(rejected)})" if rejected else ""))
         return 2
-    kind, host = domains[0]
+    kind, host = accepted[0]
     # keep the wildcard marker: a bare host is classified as a single host downstream, so
     # `*.third.example.org` would lose its `*.` on the way to the scope
     extras = [(f"*.{h}" if k == "wildcard" else h)
-              for k, h in accepted if (k, h) != (kind, host)]
+              for k, h in accepted[1:] if (k, h) != (kind, host)]
     if rejected:
         _out(f"ignored: {', '.join(rejected)}")
     try:
-        eng = Engagement.create(host, base, args.name, extras,
+        eng = Engagement.create(primary_text or host, base, args.name, extras,
                                 owner=getattr(args, "owner", "local"))
     except ValueError as exc:
         _out(f"error: {exc}")
@@ -474,9 +476,15 @@ def cmd_init(args) -> int:
 
 
 def cmd_scope(args) -> int:
+    from . import filters as filters_mod
     from . import scope as scope_mod
 
     eng = _load_eng(args.eng)
+    if getattr(args, "exclude", None):
+        path = Path(eng.artifacts) / filters_mod.FILTER_FILE
+        patterns = filters_mod.save(path, list(args.exclude))
+        _out(f"exclusions: {filters_mod.summary(patterns)}")
+        return 0
     if args.add:
         accepted, rejected = scope_mod.parse_many(args.add)
         if rejected:
@@ -498,6 +506,39 @@ def cmd_scope(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
+def cmd_session(args) -> int:
+    """Set, show or clear the session used for authenticated scanning."""
+    from . import sessions as sessions_mod
+
+    eng = _load_eng(args.eng)
+    if args.clear:
+        sessions_mod.clear(eng)
+        _out("session cleared — scans are anonymous again")
+        return 0
+    if args.cookie is not None or args.header or args.user_agent is not None:
+        try:
+            sessions_mod.save(eng, cookies=args.cookie or "",
+                              headers=args.header or [],
+                              user_agent=args.user_agent or "")
+        except sessions_mod.SessionError as exc:
+            _out(f"error: {exc}")
+            return 2
+        _out(f"saved — {sessions_mod.summary(eng)}")
+        _out("  used by httpx, katana, nuclei, feroxbuster, dirsearch and ffuf")
+        return 0
+    view = sessions_mod.for_display(eng)
+    _out(f"{eng.name}: {view['summary']}")
+    if view["cookies"]:
+        _out(f"  cookie     : {view['cookies']}")
+    for name in view["headers"]:
+        _out(f"  header     : {name}")
+    if view["user_agent"]:
+        _out(f"  user-agent : {view['user_agent']}")
+    if not view["active"]:
+        _out("  set one with: reconx session --eng %s --cookie 'session=…'" % eng.name)
+    return 0
+
+
 def _repo_root() -> Path:
     """Where README.md and docs/ live, for a checkout and for an installed package."""
     here = Path(__file__).resolve().parent
@@ -505,6 +546,27 @@ def _repo_root() -> Path:
         if (candidate / "README.md").is_file():
             return candidate
     return here
+
+
+def cmd_whatsnew(args) -> int:
+    """Print the patch notes — what changed, newest first, no pager."""
+    from . import whatsnew as whatsnew_mod
+
+    if not whatsnew_mod.path().is_file():
+        print("no PATCHNOTES.md next to the package — `reconx whatsnew` needs the repo or "
+              "the release tarball, not just the installed package")
+        return 1
+    entries = whatsnew_mod.sections(whatsnew_mod.read())
+    if not entries:
+        print(whatsnew_mod.read().strip())
+        return 0
+    count = max(1, int(getattr(args, "n", 1) or 1))
+    for entry in entries[:count]:
+        print(f"## {entry['heading']}\n{entry['body']}\n")
+    if len(entries) > count:
+        print(f"({len(entries) - count} older release(s) — reconx whatsnew --n "
+              f"{len(entries)}, or see CHANGELOG.md)")
+    return 0
 
 
 def cmd_readme(args) -> int:
@@ -610,9 +672,22 @@ def cmd_run(args) -> int:
         _out("mode       : DRY RUN (commands printed, nothing executed)")
     _out("")
 
+    only = getattr(args, "only", None)
+    if only:
+        owning = plan_mod.phase_of(only)
+        if owning is None:
+            _out(f"error: unknown tool {only!r} — `reconx plan --list` shows the names")
+            return 2
+        # one tool means one phase: the tool decides, not whatever --phases said
+        dropped = [n for n in numbers if n != owning]
+        numbers = [owning]
+        if dropped:
+            _out(f"note       : --only overrides --phases; phase(s) {dropped} are not run")
+        _out(f"only       : {only} — phase {owning} runs, with every other tool skipped")
+
     report = engine.run(
         eng, numbers, profile=args.profile, jobs=args.jobs, deep=args.deep,
-        active=args.active, inject=args.inject, dry_run=args.dry_run,
+        active=args.active, inject=args.inject, dry_run=args.dry_run, only=only,
         caps=_parse_caps(getattr(args, "cap", None),
                          getattr(args, "max_dir_hosts", None)),
         on_event=_event_printer(args.verbose),
@@ -1185,7 +1260,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("scope", help="show or extend engagement scope")
     s.add_argument("--eng", default=None)
     s.add_argument("--add", action="append", metavar="HOST|CIDR")
+    s.add_argument("--exclude", action="append", metavar="PATTERN",
+                   help="wildcard pattern to exclude, e.g. '*.dev.example.com'")
     s.set_defaults(func=cmd_scope)
+
+    se = sub.add_parser("session", help="set or show the authenticated session for a project")
+    se.add_argument("--eng", default=None)
+    se.add_argument("--cookie", default=None, help="Cookie header value")
+    se.add_argument("--header", action="append", metavar="'Name: value'")
+    se.add_argument("--user-agent", default=None)
+    se.add_argument("--clear", action="store_true")
+    se.add_argument("--show", action="store_true", help="masked view (the default)")
+    se.set_defaults(func=cmd_session)
 
     rd = sub.add_parser("readme", help="print the README (and the docs it points at)")
     rd.add_argument("topic", nargs="?", default=None,
@@ -1193,6 +1279,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "workflow, extension, bot, troubleshooting, reference")
     rd.add_argument("--list", action="store_true", help="list the documents")
     rd.set_defaults(func=cmd_readme)
+
+    wn = sub.add_parser("whatsnew", help="print the patch notes (what changed, newest first)")
+    wn.add_argument("--n", type=int, default=1, help="how many releases to print (default 1)")
+    wn.set_defaults(func=cmd_whatsnew)
 
     bt = sub.add_parser("bot", help="run the Discord bot (one target in, reports per phase)")
     bt.add_argument("--config", default=None, help="path to bot.json (default ~/.config/reconx/bot.json)")
@@ -1222,6 +1312,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--deep", action="store_true", help="wider caps, slower tools, more hosts")
     r.add_argument("--active", action="store_true", help="allow phases that touch the target")
     r.add_argument("--inject", action="store_true", help="enable sqlmap/dalfox payloads (off by default)")
+    r.add_argument("--only", default=None, metavar="TOOL",
+                   help="run one tool inside its phase (everything else is skipped)")
     r.add_argument("--dry-run", action="store_true", help="print commands without executing")
     r.add_argument("--cap", action="append", metavar="KEY=N",
                    help="override a phase cap, e.g. --cap dir_hosts=20")

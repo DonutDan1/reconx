@@ -625,10 +625,10 @@ class TestJsPhaseTools(unittest.TestCase):
     def test_every_requested_scanner_is_in_the_phase_plan(self):
         from reconx import plan
 
-        phase8 = plan.STEPS[8]
+        js_phase = plan.STEPS[5]
         for key in ("jsluice", "trufflehog", "mantra", "gitleaks", "js-recon"):
             with self.subTest(tool=key):
-                self.assertIn(key, phase8)
+                self.assertIn(key, js_phase)
 
     def test_gitleaks_and_js_recon_are_registered(self):
         from reconx import registry

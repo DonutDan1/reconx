@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -140,6 +141,7 @@ class Ctx:
     deep: bool = False
     active: bool = False
     inject: bool = False
+    only: str | None = None          # run this phase with a single tool (Workflow "Run")
     opts: dict = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     phase: int | None = None
@@ -261,6 +263,24 @@ class Ctx:
             self.note(f"no {kind} wordlist found — phase degraded (see `reconx wordlists`)")
         return path
 
+    def is_address_target(self) -> bool:
+        """True when there is no subdomain surface: an IP/CIDR, or a single-label name."""
+        kind = str(self.eng.meta.get("target_kind") or "")
+        if kind in ("ip", "cidr"):
+            return True
+        if self.domain and "." not in self.domain and ":" not in self.domain:
+            return True                      # localhost, an internal shortname
+        return bool(re.fullmatch(r"[0-9a-fA-F:.]+/\d{1,3}|[0-9a-fA-F:.]{2,}", self.domain or ""))
+
+    def target_cidr(self) -> str:
+        """The range to sweep, when the project is an address range."""
+        for net in self.scope.nets:                 # CIDRs live here, not in entries
+            return str(net)
+        for entry in self.scope.entries:
+            if "/" in entry:
+                return entry
+        return ""
+
     def wildcards(self) -> list[str]:
         """The project's wildcard domains, in the order they were added.
 
@@ -273,7 +293,7 @@ class Ctx:
             text = entry.strip().lower()
             if text.startswith("*.") and text[2:] not in out:
                 out.append(text[2:])
-        if not out and self.domain:
+        if not out and self.domain and not self.is_address_target():
             out.append(self.domain)
         return out
 
@@ -285,6 +305,14 @@ class Ctx:
         empty file, so the caller can skip the tool instead of feeding it garbage.
         """
         lines = read_lines(self.path(source))
+        patterns = self.exclusions()
+        if patterns:
+            from . import filters as filters_mod
+
+            lines, hidden = filters_mod.filter_lines(lines, patterns)
+            if hidden:
+                self.note(f"{source}: {len(hidden)} entr{'y' if len(hidden) == 1 else 'ies'} "
+                          f"excluded before {kind} tools")
         if kind == "dns":
             clean = sanitize_mod.dns_hosts(lines)
         elif kind == "urls":
@@ -360,12 +388,47 @@ class Ctx:
             out.extend(f"{host}:{port}" for port in ports[:4])
         return out
 
+    def session_flags(self) -> list[str]:
+        """Headers for tools that take repeated ``-H`` — empty when no session is set."""
+        from . import sessions as sessions_mod
+
+        return sessions_mod.flags(self.eng)
+
+    def ferox_flags(self) -> list[str]:
+        from . import sessions as sessions_mod
+
+        return sessions_mod.ferox_flags(self.eng)
+
+    def dirsearch_flags(self) -> list[str]:
+        from . import sessions as sessions_mod
+
+        return sessions_mod.dirsearch_flags(self.eng)
+
+    def note_session(self) -> None:
+        from . import sessions as sessions_mod
+
+        if sessions_mod.active(self.eng):
+            self.note(f"scanning signed in ({sessions_mod.summary(self.eng)})")
+
+    def exclusions(self) -> list[str]:
+        from . import filters as filters_mod
+
+        return filters_mod.load(self.path(filters_mod.FILTER_FILE))
+
     def hosts(self, name: str, cap: int | None = None) -> list[str]:
         path = self.path(name)
         hosts = read_lines(path, limit=cap)
         keep, dropped = self.scope.filter_hosts(hosts)
         if dropped:
             self.note(f"{name}: dropped {dropped} out-of-scope entries")
+        patterns = self.exclusions()
+        if patterns:
+            from . import filters as filters_mod
+
+            keep, hidden = filters_mod.filter_lines(keep, patterns)
+            if hidden:
+                self.note(f"{name}: {len(hidden)} entr{'y' if len(hidden) == 1 else 'ies'} "
+                          f"hidden by exclusion patterns")
         return keep
 
     def merge(self, sources: list[str], target: str, replace: bool = False) -> int:
@@ -391,7 +454,13 @@ class Ctx:
         return added
 
     def on(self, key: str) -> bool:
-        """Is this tool installed *and* switched on for the phase being run?"""
+        """Is this tool installed *and* switched on for the phase being run?
+
+        ``only`` narrows a phase run to one tool ("Run" on a Workflow card): the phase keeps
+        its dependency order, its artifacts and its notes, it just skips everything else.
+        """
+        if getattr(self, "only", None):
+            return key == self.only and registry.available(key)
         return registry.available(key) and plan_mod.allows(key, self.phase)
 
     def order(self, keys) -> list[str]:
@@ -464,28 +533,28 @@ PHASES: dict[int, dict] = {
         "desc": "subfinder, assetfinder, crt.sh, chaos, findomain, github-subdomains"},
     2: {"name": "Active enumeration & bruteforce", "active": True, "touches": True,
         "desc": "puredns/dnsx bruteforce, gotator permutations, ffuf vhost fuzz"},
-    3: {"name": "Infrastructure mapping", "active": False, "touches": False,
-        "desc": "asnmap -> ASN -> CIDR -> PTR, TLD expansion"},
-    4: {"name": "WAF bypass & origin IP", "active": False, "touches": False,
-        "desc": "favicon hashes, analytics pivots, CDN classification"},
-    5: {"name": "Merge, resolve & alive detection", "active": False, "touches": True,
+    3: {"name": "Merge, resolve & alive detection", "active": False, "touches": True,
         "desc": "httpx probe, screenshots, tech fingerprint (in-scope HTTP only)"},
-    6: {"name": "Virtual host enumeration", "active": True, "touches": True,
-        "desc": "Host: FUZZ against discovered IPs, TLS-cert hostnames"},
-    7: {"name": "URL & endpoint discovery", "active": False, "touches": True,
+    4: {"name": "URL & endpoint discovery", "active": False, "touches": True,
         "desc": "wayback, gau, katana, gospider, parameter mining"},
-    8: {"name": "JavaScript & secret extraction", "active": False, "touches": True,
+    5: {"name": "JavaScript & secret extraction", "active": False, "touches": True,
         "desc": "subjs, jsluice, source maps, trufflehog, regex sweep"},
-    9: {"name": "Directory & sensitive file discovery", "active": True, "touches": True,
+    6: {"name": "Directory & sensitive file discovery", "active": True, "touches": True,
         "desc": "feroxbuster/ffuf, bfac, robots history, wayback files"},
-    10: {"name": "GitHub & source intelligence", "active": False, "touches": False,
-         "desc": "gitdorker, trufflehog github, metadata extraction"},
-    11: {"name": "Port scanning & services", "active": True, "touches": True,
+    7: {"name": "Infrastructure mapping", "active": False, "touches": False,
+        "desc": "asnmap -> ASN -> CIDR -> PTR, TLD expansion"},
+    8: {"name": "WAF bypass & origin IP", "active": False, "touches": False,
+        "desc": "favicon hashes, analytics pivots, CDN classification"},
+    9: {"name": "Port scanning & services", "active": True, "touches": True,
          "desc": "naabu, nmap version scan, network templates"},
-    12: {"name": "Automated vulnerability scanning", "active": True, "touches": True,
+    10: {"name": "Automated vulnerability scanning", "active": True, "touches": True,
          "desc": "nuclei (and sqlmap/dalfox only with --inject)"},
-    13: {"name": "Subdomain takeover detection", "active": False, "touches": True,
+    11: {"name": "Subdomain takeover detection", "active": False, "touches": True,
          "desc": "subzy, CNAME fingerprinting, dangling-target confirmation"},
+    12: {"name": "GitHub & source intelligence", "active": False, "touches": False,
+         "desc": "gitdorker, trufflehog github, metadata extraction"},
+    13: {"name": "Virtual host enumeration", "active": True, "touches": True,
+        "desc": "Host: FUZZ against discovered IPs, TLS-cert hostnames"},
     14: {"name": "Per-class attack-tool sweep", "active": True, "touches": True,
          "desc": "XSS, SQLi, CMDi/SSTI, LFI, SSRF, cache, smuggling, 403 bypass, GraphQL, "
                  "secrets, exposed git — whichever catalogue tools are installed"},
@@ -569,6 +638,11 @@ def _ct_from_crtsh(text: str, dom: str) -> set[str]:
 
 
 def phase1_passive(ctx: Ctx) -> dict:
+    if ctx.is_address_target():
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["address target — no subdomains to scrape; run phase 3 for the "
+                          "live-host sweep, then phase 5 and 11"]}
+
     dom, prof = ctx.domain, ctx.gov.profile
     produced: list[str] = []
     used: list[str] = []
@@ -695,6 +769,11 @@ def phase1_passive(ctx: Ctx) -> dict:
 
 # ------------------------------------------------------------------ phase 2
 def phase2_active(ctx: Ctx) -> dict:
+    if ctx.is_address_target():
+        return {"count": 0, "artifacts": [], "tools": [],
+                "notes": ["address target — nothing to brute force by name; phase 11 scans "
+                          "its ports"]}
+
     dom = ctx.domain
     prof = ctx.gov.profile
     wl = ctx.wl("dns")
@@ -814,6 +893,48 @@ def phase3_infra(ctx: Ctx) -> dict:
     used: list[str] = []
     asns: set[str] = set()
 
+    # An address project starts here: there are no names to scrape or brute force, so the
+    # first useful step is finding which addresses in the range answer at all. Without it
+    # phases 5 and 11 had nothing to probe and reported "no hosts".
+    cidr = ctx.target_cidr()
+    if cidr and not ctx.is_address_target():
+        # A domain project may have been given an IP range through the scope form
+        # ("IP range — 203.0.113.0/24"). Sweep it here so phases 5 and 11 have addresses;
+        # otherwise the range sat in scope and nothing ever scanned it.
+        ctx.run(["nmap", "-sn", "-n", "--max-retries", "1", "-T4", cidr],
+                "nmap_sweep.txt", timeout=600)
+        live = sorted({
+            match.group(1)
+            for line in read_lines(ctx.path("nmap_sweep.txt"))
+            if (match := re.search(r"Nmap scan report for (?:\S+ \()?([\d.]+)\)?", line))
+        })
+        if live:
+            existing = read_lines(ctx.path("infra_ips.txt"))
+            write_lines(ctx.path("infra_ips.txt"), sorted(set(existing) | set(live)))
+            produced.append("nmap_sweep.txt"); produced.append("infra_ips.txt")
+            used.append(f"nmap -sn ({len(live)} in {cidr})")
+            ctx.note(f"scope range {cidr}: {len(live)} live host(s) added to the scan list")
+
+    if ctx.is_address_target():
+        if cidr:
+            ctx.run(["nmap", "-sn", "-n", "--max-retries", "1", "-T4", cidr],
+                    "nmap_sweep.txt", timeout=600)
+            live = sorted({
+                match.group(1)
+                for line in read_lines(ctx.path("nmap_sweep.txt"))
+                if (match := re.search(r"Nmap scan report for (?:\S+ \()?([\d.]+)\)?", line))
+            })
+            write_lines(ctx.path("infra_ips.txt"), live)
+            produced.append("nmap_sweep.txt"); produced.append("infra_ips.txt")
+            used.append(f"nmap -sn ({len(live)} live)")
+            ctx.note(f"address target: {len(live)} live host(s) in {cidr}")
+        else:
+            write_lines(ctx.path("infra_ips.txt"), [dom])
+            produced.append("infra_ips.txt")
+            ctx.note(f"address target: scanning {dom} directly")
+        return {"count": count_lines(ctx.path("infra_ips.txt")), "artifacts": produced,
+                "tools": used, "notes": list(ctx.notes)}
+
     if ctx.on("asnmap"):
         # ASN by *domain* is a DNS lookup under the hood: on a CDN-fronted host it returns
         # the CDN's ASN, and for a bare apex with no A record it returns nothing at all.
@@ -893,7 +1014,10 @@ def phase3_infra(ctx: Ctx) -> dict:
             ips.add(str(ip))
         if len(ips) >= cap_ip:
             break
-    write_lines(ctx.path("infra_ips.txt"), sorted(ips))
+    # Union, never replace: the sweep already put live addresses here, and overwriting
+    # them with the ASN/PTR set is how phase 5 ended up with nothing to probe.
+    merged = sorted(set(ips) | set(read_lines(ctx.path("infra_ips.txt"))))
+    write_lines(ctx.path("infra_ips.txt"), merged)
     produced.append("infra_ips.txt")
     if ips:
         ctx.note(f"infra: {len(cidrs)} CIDRs -> {len(ips)} IPs (capped for resource safety)")
@@ -909,7 +1033,8 @@ def phase3_infra(ctx: Ctx) -> dict:
         ctx.run(["tldbrute", "-d", root_domain(dom)], "tld_variants.txt", timeout=600)
         produced.append("tld_variants.txt"); used.append("tldbrute")
 
-    return {"count": len(ips), "artifacts": produced + ["asns.txt", "cidrs.txt"],
+    swept = count_lines(ctx.path("infra_ips.txt"))
+    return {"count": max(len(ips), swept), "artifacts": produced + ["asns.txt", "cidrs.txt"],
             "tools": used, "notes": list(ctx.notes)}
 
 
@@ -978,18 +1103,30 @@ def phase5_alive(ctx: Ctx) -> dict:
     ctx.merge(["subs_passive.txt", "subs_active.txt", "ptr_domains.txt",
                "origin_candidates.txt", "alive.txt"], "subs_all.txt")
     all_hosts = ctx.hosts("subs_all.txt")
+    # addresses discovered by the sweep belong in the probe list even when the project is
+    # domain-based: a CIDR added through the scope form is part of the surface
+    swept = [ip for ip in read_lines(ctx.path("infra_ips.txt"))
+             if re.fullmatch(r"[0-9a-fA-F:.]+", ip)]
+    if swept:
+        all_hosts = list(dict.fromkeys(all_hosts + swept))
     if not all_hosts:
         # An IP (or CIDR) target has no subdomains to scrape: phase 1 finds nothing and
         # every later phase then reported "no hosts to probe", so `-d 10.0.0.5:8443`
         # never scanned anything. Seed the probe list with the address itself.
         seeds = [entry for entry in ctx.scope.entries
                  if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?", entry)]
-        if not seeds and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ctx.domain):
+        if not seeds and (re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ctx.domain)
+                          or ctx.is_address_target()):
             seeds = [ctx.domain]
+        swept = read_lines(ctx.path("infra_ips.txt"))
+        if swept:
+            seeds = swept
         if seeds:
-            all_hosts = seeds[:1] if "/" in seeds[0] else seeds
+            all_hosts = seeds[:1] if seeds[0].count("/") == 1 else [
+                entry.split("/")[0] if "/" in entry else entry for entry in seeds]
             write_lines(ctx.path("subs_all.txt"), all_hosts)
-            ctx.note(f"no subdomains for an address target — probing {all_hosts[0]} directly")
+            ctx.note(f"no subdomains for an address target — probing "
+                     f"{len(all_hosts)} live address(es)")
     write_lines(ctx.path("subs_all.txt"), all_hosts)
     produced.append("subs_all.txt")
     if not all_hosts:
@@ -1004,8 +1141,10 @@ def phase5_alive(ctx: Ctx) -> dict:
     write_lines(ctx.path(".httpx_in.txt"),
                 sanitize_mod.http_targets(targets)[: ctx.caps["httpx_hosts"]])
     if ctx.on("httpx"):
+        ctx.note_session()
         ctx.run(["httpx", "-silent", "-status-code", "-content-length", "-web-server",
                  "-title", "-tech-detect", "-follow-redirects",
+                 *ctx.session_flags(),
                  "-threads", str(prof.httpx_threads), "-timeout", "10",
                  "-rate-limit", str(max(20, prof.httpx_threads * 2))],
                 "alive_raw.txt", stdin_path=ctx.path(".httpx_in.txt"), timeout=1800)
@@ -1192,7 +1331,7 @@ def phase7_urls(ctx: Ctx) -> dict:
         ctx.run(["katana", "-list", str(ctx.path(".katana_in.txt")),
                  "-d", str(min(prof.katana_depth, 3)), "-c", str(prof.katana_concurrency),
                  "-jc", "-silent", "-fs", "rdn", "-timeout", "5", "-retry", "1",
-                 "-rl", "120", "-mrs", "1048576"],
+                 "-rl", "120", "-mrs", "1048576", *ctx.session_flags()],
                 "urls_katana.txt", timeout=1200,
                 fallback=[{"argv": ["gospider", "-S", str(ctx.path(".katana_in.txt")),
                                     "-d", str(prof.katana_depth), "-q", "--no-redirect"],
@@ -1616,6 +1755,7 @@ def phase9_dirs(ctx: Ctx) -> dict:
         ctx.run(["feroxbuster", "--stdin", "-w", str(wl), "-t", str(prof.ffuf_threads),
                  "-d", "2", "-k", "--silent", "--no-state",
                  "--rate-limit", "150", "--time-limit", "12m", "-L", "2",
+                 *ctx.ferox_flags(),
                  "-x", "php,html,json,js,txt,bak,old,zip,tar,gz"],
                 "dirs_ferox.txt", stdin_path=ctx.path(".fe_in.txt"), timeout=900,
                 window=True)
@@ -1630,7 +1770,8 @@ def phase9_dirs(ctx: Ctx) -> dict:
                 # reads the same host list and writes a plain report we can parse.
                 ctx.note("feroxbuster found nothing — trying dirsearch on the same hosts")
                 ctx.run(["dirsearch", "-l", str(ctx.path(".fe_in.txt")),
-                         "--full-url", "-q", "-O", "plain", "-o", str(ctx.path(".ds_raw.txt"))],
+                         "--full-url", "-q", "-O", "plain", *ctx.dirsearch_flags(),
+                         "-o", str(ctx.path(".ds_raw.txt"))],
                         None, timeout=1800)
                 urls = sorted({m.group(0).rstrip(".,)")
                                for m in (re.search(r"https?://[^\s'\"<>]+", line or "")
@@ -1775,8 +1916,27 @@ def phase11_ports(ctx: Ctx) -> dict:
     ips = read_lines(ctx.path("infra_ips.txt"))
     if not ips:
         hosts = read_lines(ctx.path("alive.txt"))
-        ips = sorted({normalise(u.split("//", 1)[-1]) for u in hosts})
-        ips = [i for i in ips if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", i)]
+        candidates = sorted({normalise(u.split("//", 1)[-1]) for u in hosts})
+        ips = [i for i in candidates if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", i)]
+        # A name target (localhost, an internal shortname) has no address in the artifact:
+        # resolve it, or "port scan" quietly finds nothing to scan.
+        names = [i for i in candidates if i not in ips][:50]
+        for name in names:
+            try:
+                resolved = socket.gethostbyname(name)
+            except OSError:
+                continue
+            if resolved not in ips:
+                ips.append(resolved)
+                ctx.note(f"ports: resolved {name} → {resolved}")
+    # The origin phase runs immediately before this one: whatever it decided is the real
+    # address behind a CDN is exactly what wants a port scan, not the edge we already have.
+    origin = [i for i in read_lines(ctx.path("origin_candidates.txt"))
+              if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", i)]
+    added = [i for i in origin if i not in ips]
+    if added:
+        ips.extend(added)
+        ctx.note(f"ports: added {len(added)} origin candidate(s) from the CDN pass")
     if not ips:
         return {"count": 0, "artifacts": [], "tools": [],
                 "notes": ["no IPs to scan — run phase 3 (infra) or phase 5 (alive)"]}
@@ -1859,7 +2019,9 @@ def phase12_vuln(ctx: Ctx) -> dict:
         # CVE corpus as the remaining budget can actually finish — and a note saying what
         # was covered. Batched, so a timeout costs one batch instead of everything.
         rate = max(prof.nuclei_rate, 3 * prof.nuclei_rate if ctx.deep else prof.nuclei_rate)
+        ctx.note_session()
         base = ["nuclei", "-list", str(ctx.path(".chunk_in.txt")),
+                *ctx.session_flags(),
                 "-rl", str(rate), "-c", str(prof.nuclei_bulk),
                 "-bs", str(prof.nuclei_bulk * 2), "-timeout", "5", "-retries", "1",
                 "-ni", "-duc", "-etags", "dos,fuzz,intrusive",
@@ -2151,11 +2313,24 @@ def phase14_attack(ctx: Ctx) -> dict:
             "notes": list(ctx.notes)}
 
 
+# Phase ids are the execution position, and the function names kept their original
+# numbers: id 3 runs phase5_alive because "merge, resolve & alive" is the third thing that
+# runs. The names are historical; the ids are what the UI, the CLI and the plan use.
 DISPATCH = {
-    1: phase1_passive, 2: phase2_active, 3: phase3_infra, 4: phase4_origin,
-    5: phase5_alive, 6: phase6_vhost, 7: phase7_urls, 8: phase8_js,
-    9: phase9_dirs, 10: phase10_source, 11: phase11_ports, 12: phase12_vuln,
-    13: phase13_takeover, 14: phase14_attack,
+    1: phase1_passive,            # passive subdomain enumeration
+    2: phase2_active,            # active enumeration & bruteforce
+    3: phase5_alive,            # merge, resolve & alive detection
+    4: phase7_urls,            # URL & endpoint discovery
+    5: phase8_js,            # JavaScript & secret extraction
+    6: phase9_dirs,            # directory & sensitive file discovery
+    7: phase3_infra,            # infrastructure mapping
+    8: phase4_origin,            # WAF bypass & origin IP
+    9: phase11_ports,            # port scanning & services
+    10: phase12_vuln,            # automated vulnerability scanning
+    11: phase13_takeover,            # subdomain takeover detection
+    12: phase10_source,            # GitHub & source intelligence
+    13: phase6_vhost,            # virtual host enumeration
+    14: phase14_attack,            # per-class attack-tool sweep
 }
 
 # Tools that share a job: if one of them ran, the others were not "skipped".

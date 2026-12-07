@@ -10,18 +10,18 @@ from reconx.state import Engagement
 
 class TestOwnership(unittest.TestCase):
     def test_exact_names(self):
-        self.assertEqual(catalog.phase_for("alive.txt"), 5)
+        self.assertEqual(catalog.phase_for("alive.txt"), 3)
         self.assertEqual(catalog.phase_for("subs_passive.txt"), 1)
-        self.assertEqual(catalog.phase_for("nuclei.txt"), 12)
-        self.assertEqual(catalog.phase_for("ports_open.txt"), 11)
+        self.assertEqual(catalog.phase_for("nuclei.txt"), 10)
+        self.assertEqual(catalog.phase_for("ports_open.txt"), 9)
 
     def test_per_host_names_fall_back_to_the_prefix(self):
-        self.assertEqual(catalog.phase_for("dirs_203.0.113.10.txt"), 9)
-        self.assertEqual(catalog.phase_for("backup_203.0.113.10.txt"), 9)
+        self.assertEqual(catalog.phase_for("dirs_203.0.113.10.txt"), 6)
+        self.assertEqual(catalog.phase_for("backup_203.0.113.10.txt"), 6)
 
     def test_phase_owned_directories(self):
-        self.assertEqual(catalog.phase_for("screenshots/203.0.113.10/home.png"), 5)
-        self.assertEqual(catalog.phase_for("downloads/api/main.js"), 8)
+        self.assertEqual(catalog.phase_for("screenshots/203.0.113.10/home.png"), 3)
+        self.assertEqual(catalog.phase_for("downloads/api/main.js"), 5)
 
     def test_unknown_files_are_unassigned_not_guessed(self):
         self.assertEqual(catalog.phase_for("my-notes.dat"), None)
@@ -34,8 +34,8 @@ class TestOwnership(unittest.TestCase):
         grouped = catalog.grouped(["weird.dat", "nuclei.txt", "alive.txt"])
         keys = list(grouped)
         self.assertEqual(keys[-1], "Unassigned")
-        self.assertEqual(keys[0], catalog.label(5))
-        self.assertEqual(grouped[catalog.label(5)], ["alive.txt"])
+        self.assertEqual(keys[0], catalog.label(3))
+        self.assertEqual(grouped[catalog.label(3)], ["alive.txt"])
 
 
 class TestCatalogMatchesThePhases(unittest.TestCase):
@@ -77,3 +77,39 @@ class TestApiPayload(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRelevant(unittest.TestCase):
+    """The Artifacts view opens on what an operator should read first."""
+
+    def test_the_list_is_ordered_and_names_real_artifacts(self):
+        from reconx import catalog
+
+        names = [name for name, _ in catalog.RELEVANT]
+        self.assertGreaterEqual(len(names), 8)
+        self.assertEqual(names[0], "alive.txt", "everything keys off the alive list")
+        for name in names:
+            with self.subTest(artifact=name):
+                self.assertIn(name, catalog.OWNER, "relevant names must be real artifacts")
+
+    def test_empty_and_missing_files_are_dropped(self):
+        from reconx import catalog
+
+        files = [{"name": "alive.txt", "lines": 3}, {"name": "urls_all.txt", "lines": 0},
+                 {"name": "unrelated.json", "lines": 9}]
+        relevant = catalog.relevant(files)
+        self.assertEqual([f["name"] for f in relevant], ["alive.txt"])
+        self.assertTrue(relevant[0]["why"])
+
+    def test_order_beats_the_input_order(self):
+        from reconx import catalog
+
+        files = [{"name": "nuclei.txt", "lines": 1}, {"name": "alive.txt", "lines": 1}]
+        self.assertEqual([f["name"] for f in catalog.relevant(files)],
+                         ["alive.txt", "nuclei.txt"])
+
+    def test_why_is_only_for_relevant_artifacts(self):
+        from reconx import catalog
+
+        self.assertTrue(catalog.why("alive.txt"))
+        self.assertEqual(catalog.why("subs_subfinder.txt"), "")

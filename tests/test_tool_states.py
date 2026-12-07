@@ -155,7 +155,7 @@ class TestEnvironmentAndLimits(unittest.TestCase):
     def test_registry_multiplier_by_binary(self):
         from reconx import registry
 
-        self.assertEqual(registry.for_binary("/root/go/bin/gowitness").rss_multiplier(), 4.0)
+        self.assertEqual(registry.for_binary("/usr/local/bin/gowitness").rss_multiplier(), 4.0)
         self.assertEqual(registry.for_binary("subfinder").rss_multiplier(), 1.0)
         self.assertIsNone(registry.for_binary("definitely-not-a-tool"))
 
@@ -215,8 +215,8 @@ class TestToolInvocations(unittest.TestCase):
     def test_cdncheck_uses_input_flag(self):
         from reconx.runner import write_lines
 
-        plans = self._plans(4, lambda eng: write_lines(eng.artifact("alive.txt"),
-                                                       ["https://example.com"]))
+        plans = self._plans(8, lambda eng: write_lines(eng.artifact("alive.txt"),
+                                                        ["https://example.com"]))
         cdn = [p for p in plans if p.startswith("cdncheck")]
         self.assertTrue(cdn, plans)
         self.assertIn(" -i ", cdn[0])
@@ -229,7 +229,7 @@ class TestToolInvocations(unittest.TestCase):
             write_lines(eng.artifact("alive.txt"), ["https://example.com"])
             write_lines(eng.artifact("subs_all.txt"), ["example.com"])
 
-        plans = self._plans(9, seed)
+        plans = self._plans(6, seed)
         bfac = [p for p in plans if p.startswith("bfac")]
         self.assertTrue(bfac, plans)
         self.assertIn(" -level 3", bfac[0])
@@ -240,11 +240,11 @@ class TestToolInvocations(unittest.TestCase):
         from reconx.runner import write_lines
 
         def seed(eng):
-            # phase 5 probes subs_all; a dry run no longer writes it for you
+            # the alive phase probes subs_all; a dry run no longer writes it for you
             write_lines(eng.artifact("subs_all.txt"), ["https://example.com"])
             write_lines(eng.artifact("alive.txt"), ["https://example.com"])
 
-        plans = self._plans(5, seed)
+        plans = self._plans(3, seed)
         gw = [p for p in plans if p.startswith("gowitness")]
         self.assertTrue(gw, plans)
         self.assertIn("--write-db-uri sqlite://", gw[0])

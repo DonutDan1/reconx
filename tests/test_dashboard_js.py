@@ -230,7 +230,8 @@ class TestOverviewMatchesWorkflow(unittest.TestCase):
         from reconx import dashboard
 
         order = [row["id"] for row in dashboard._phases_in_workflow_order()]
-        self.assertEqual(order, [1, 2, 5, 7, 8, 9, 3, 11, 12, 13, 10, 6, 4, 14],
+        # phase ids are assigned in execution order, so the list reads 1..14 top to bottom
+        self.assertEqual(order, list(range(1, 15)),
                          "the overview must run what the workflow runs, in its order")
 
     def test_every_round_is_covered_by_exactly_one_phase(self):
@@ -346,8 +347,7 @@ class TestPhaseOrdering(unittest.TestCase):
         from reconx import engine
 
         every = list(range(1, 15))
-        self.assertEqual(engine._canonical_order(every), [1, 2, 5, 7, 8, 9, 3, 11, 12, 13,
-                                                          10, 6, 4, 14])
+        self.assertEqual(engine._canonical_order(every), list(range(1, 15)))
         # a caller's order is irrelevant, and a subset keeps the same relative order
         self.assertEqual(engine._canonical_order(reversed(every)), engine._canonical_order(every))
         self.assertEqual(engine._canonical_order([12, 1, 5]), [1, 5, 12])

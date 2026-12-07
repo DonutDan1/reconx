@@ -45,18 +45,30 @@ class Engagement:
         root.mkdir(parents=True, exist_ok=True)
         for sub in ("artifacts", "logs", "screenshots", "reports"):
             (root / sub).mkdir(exist_ok=True)
-        sc = scope_mod.Scope.from_domain(dom)
+        # An address target (10.0.0.5 or 10.0.0.0/24) is scope, not a domain: adding
+        # *.10.0.0.5 would be nonsense and the subdomain phases have nothing to ask for.
+        try:
+            kind, host = scope_mod.classify(domain)
+        except ValueError:
+            kind, host = "wildcard", dom
+        if kind in ("ip", "cidr"):
+            dom = host
+            sc = scope_mod.Scope([host])
+        else:
+            sc = scope_mod.Scope.from_domain(dom)
         # Extras arrive as a pasted list ("*.a.com, *.b.com", a CIDR, a subdomain). Each
         # wildcard must add both the apex and *.<apex>, else the second wildcard covered
         # only its own apex and every subdomain of it was dropped as out of scope.
         accepted, _rejected = scope_mod.parse_many(list(extra_scope or []))
-        for kind, host in accepted:
-            for entry in ([host] if kind == "cidr" else
-                          [host, f"*.{host}"] if kind == "wildcard" else [host]):
+        for extra_kind, extra_host in accepted:      # not `kind`: that names the target
+            for entry in ([extra_host] if extra_kind == "cidr" else
+                          [extra_host, f"*.{extra_host}"] if extra_kind == "wildcard"
+                          else [extra_host]):
                 sc.add(entry)
         eng = cls(root=root, domain=dom, name=slugify(name), scope=sc,
                   meta={"phases": {}, "profile": None, "active": False, "notes": [],
-                        "owner": (owner or "local").lower(), "ports": ports})
+                        "owner": (owner or "local").lower(), "ports": ports,
+                        "target_kind": kind})
         eng.save_scope()
         eng.save()
         return eng
@@ -125,7 +137,11 @@ class Engagement:
 
     # ---------------------------------------------------------------- persistence
     def save(self) -> None:
-        payload = {
+        # Every meta key is persisted. This used to be a fixed whitelist, so `ports` and
+        # `target_kind` were written on create and silently dropped on the next save: an
+        # IP:PORT project forgot its port as soon as anything else was recorded.
+        payload = dict(self.meta or {})
+        payload.update({
             "domain": self.domain,
             "name": self.name,
             "created": self.created,
@@ -135,7 +151,7 @@ class Engagement:
             "notes": self.meta.get("notes", []),
             "owner": self.owner,
             "updated": time.time(),
-        }
+        })
         tmp = self.root / (MANIFEST + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(self.root / MANIFEST)

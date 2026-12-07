@@ -387,3 +387,118 @@ first when something looks like a false positive. Responses are cached per
 engagement under `explanations/` (keyed by model + prompt hash), so re-opening a
 finding costs nothing. Nothing leaves the machine until you press Explain, and
 without a key the feature degrades to the static cards instead of erroring.
+
+## Authenticated scanning: sessions
+
+A session is a cookie, extra headers and an optional user agent, kept per project in
+`session.json` (mode 600). It is injected into every tool that can carry headers —
+**httpx, katana, nuclei, feroxbuster, dirsearch, ffuf** — so phases 5, 7, 9 and 12 scan
+signed in. Scope still applies: a session authenticates the requests that were already
+legal, it never makes an out-of-scope host reachable.
+
+Metadata → **Session** sets it. The value is write-only through the API: the page and
+`reconx session --eng X` only ever show a mask (`sess…f456 (20 chars)`, `Authorization`),
+so an authenticated project cannot be turned into a credential leak by opening the
+dashboard in a shared window. The audit log records header *names*, never values.
+
+```bash
+reconx session --eng acme --cookie 'session=…; csrf=…'   --header 'Authorization: Bearer …' --user-agent 'Mozilla/5.0 …'
+reconx session --eng acme          # masked view
+reconx session --eng acme --clear
+```
+
+## Exclusions: words and subdomains to ignore
+
+Wildcard patterns drop entries *before any tool sees them*:
+
+```bash
+reconx scope --eng acme --exclude '*.dev.example.com' --exclude 'test*'
+```
+
+Matched against the host, the full URL and the path, so `*/admin/*` works too. The scope
+card in the UI has the same field, and every phase reports what it hid
+(`alive.txt: 12 entries hidden by exclusion patterns`).
+
+## Picking up where you left off
+
+Switching tabs preserves the scroll position per view, and the Metadata tab reopens on the
+section you left (Captures, Parameters, Secrets, Other, Session).
+
+## Artifacts: the Relevant strip
+
+The Artifacts view opens on a **★ Relevant** group above the phase groups — the files an
+operator should read first, in the order the decisions are made:
+
+`alive.txt` → `subs_all.txt` → `urls_all.txt` → `dirs.txt` → `ports_open.txt` →
+`js_files.txt` → `secrets.txt` → `params.txt` → `nuclei.txt` → `takeover_candidates.txt` →
+`vhosts.txt`
+
+Each entry carries one line saying why it matters, and empty files are left out, so the
+section never advertises something with nothing in it. The order and wording live in
+`catalog.RELEVANT`, which also feeds the API (`/api/artifacts` → `relevant`) — the CLI, the
+dashboard and the docs cannot drift.
+
+## From metadata to the file
+
+Every row in **Metadata → Other metadata** is a link into the artifact it names: clicking
+`urls_all.txt` switches to Artifacts, opens that file in the preview pane, scrolls its row
+into view and flashes it. Relevant artifacts are marked with the same ★ in the table.
+
+The selection is kept in state rather than only in the DOM, because the one-second status
+poll re-renders the list — a class applied directly to a row would be wiped out mid-click.
+
+## One number per label
+
+The overview strip and the Metadata chips used to disagree because they measured different
+things under the same name: the strip counted **lines in an artifact**, the chips counted
+**rows in a parsed table**. They now come from one place per label, and each stat says which
+it is on hover:
+
+| stat | source |
+|---|---|
+| Subdomains, Live hosts, URLs, Takeover candidates, Scanner hits | lines in that artifact |
+| Parameters, Secrets | rows in `Metadata → Parameters` / `Secrets` |
+
+Parsed counts are memoised on the artifacts' size and mtime, so the one-second `/api/state`
+poll does not re-read an 18k-line file. `reconx/findings.summary_cached()` is the only
+reader; `/api/state` and `/api/findings` return the same numbers.
+
+## When the metadata will not load
+
+A failed load now says so: the chips show `—`, the table is replaced by
+`could not load metadata — <reason>` and a **Retry** button, and a late reply for a project
+you already left is discarded instead of overwriting the current one.
+
+Booting straight onto the Metadata view (a bookmark to `#shots`, or a reload) used to show
+three zeros, because the tab asked for findings before the first state poll had named the
+engagement. It now waits for that poll and then loads; a run that rewrites an artifact
+reloads the tab on its own.
+
+## Running a single tool
+
+Every card on the Workflow view carries a **Run** button. Two paths behind it, one button:
+
+- a tool with a single-tool recipe (`toollib`) runs that recipe directly;
+- a tool without one runs **the phase that owns it, restricted to that tool** — same
+  dependency order, same artifacts, same notes, and the phase reports the rest as
+  `not attempted this run: spk, dnsx, tldbrute`. That restriction is `Ctx.only`.
+
+Hover the button: it says which of the two it is. The CLI has the same thing:
+
+```bash
+reconx run --eng acme --only asnmap        # phase 7, asnmap only
+reconx run --eng acme --only naabu --active
+```
+
+`--only` decides the phase from the tool (`reconx plan --list` shows the names), so it
+overrides `--phases` and says which phases it dropped.
+
+## What's new
+
+The version next to the wordmark is a button. Clicking it (or focusing it and pressing
+Enter) opens a panel with the newest release notes — the same text `reconx whatsnew` prints,
+served pre-rendered from `/api/whatsnew` so the browser needs no markdown parser.
+
+It closes on **✕**, a click outside the panel, or **Esc**, and returns focus to the version.
+**Show older releases** adds three more each time. Nothing is persisted: it is a read-only
+glance, not a changelog you have to dismiss.

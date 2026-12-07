@@ -98,12 +98,18 @@ def resolve_phases(spec: str | None, active: bool, deep: bool) -> list[int]:
     return sorted(dict.fromkeys(out))
 
 
-def _canonical_order(numbers) -> list[int]:
+# For an IP or CIDR project the shape of the work is different: there are no names to
+# scrape, so the sweep has to come first and the probe/port rounds follow it.
+ADDRESS_ORDER = (7, 3, 9, 6, 4, 5, 8, 10, 11, 12, 13, 14, 1, 2)
+
+
+def _canonical_order(numbers, address_target: bool = False) -> list[int]:
     """The order phases actually run in: the workflow's, then anything it does not list."""
     try:
         from . import workflow
 
-        order = [int(spec["phase"]) for spec in workflow.ROUNDS]
+        order = list(ADDRESS_ORDER) if address_target else [
+            int(spec["phase"]) for spec in workflow.ROUNDS]
     except Exception:                                     # noqa: BLE001 - never fatal
         order = []
     wanted = list(numbers)
@@ -130,6 +136,7 @@ def run(
     on_event=None,
     cancel=None,
     username: str | None = None,
+    only: str | None = None,
 ) -> RunReport:
     cfg = settings_mod.load()
     if (profile in (None, "", "auto")):
@@ -209,7 +216,7 @@ def run(
     runner = Runner(gov, eng.logs, eng.artifacts, on_event=emit, dry_run=dry_run,
                     extra_env=user_env, cancel=cancel)
     ctx = phases_mod.Ctx(eng=eng, runner=runner, gov=gov, deep=deep, active=active,
-                         inject=inject, opts={"caps": caps or {}})
+                         inject=inject, opts={"caps": caps or {}}, only=only)
     # one budget for the whole phase: a phase whose tools each run to their own ceiling
     # can block a whole engagement (nuclei alone timed out at 3600 s five times)
     ctx.budget = float(getattr(gov.profile, "phase_budget", 1800))
@@ -217,7 +224,12 @@ def run(
     # order is fixed no matter what order a caller passes. It is the *workflow* order now,
     # not 1..14: numeric put origin-IP (4) before alive detection (5) and ports (11)
     # before the ASN/CIDR map (3) that feeds it.
-    numbers = _canonical_order(dict.fromkeys(int(n) for n in numbers))
+    # A CIDR anywhere in scope makes this an address workflow too: the sweep has to run
+    # before anything probes hosts, or phase 5 finds nothing to probe.
+    scope_nets = getattr(getattr(eng, "scope", None), "nets", None) or []
+    address_target = (str((getattr(eng, "meta", {}) or {}).get("target_kind") or "")
+                      in ("ip", "cidr")) or bool(scope_nets)
+    numbers = _canonical_order(dict.fromkeys(int(n) for n in numbers), address_target)
     # A previous run that died left phases "running". Clear those before we start, but
     # keep the phases of *this* run as they are (they are about to be set again anyway).
     try:

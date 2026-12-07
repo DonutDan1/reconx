@@ -33,7 +33,7 @@ class TestPlanDefaults(PlanCase):
                 self.assertEqual(entry["order"], entry["enabled"])
 
     def test_default_order_matches_the_phase_source(self):
-        self.assertEqual(plan.STEPS[9][:3], ("feroxbuster", "dirsearch", "ffuf"))
+        self.assertEqual(plan.STEPS[6][:3], ("feroxbuster", "dirsearch", "ffuf"))
         self.assertEqual(plan.STEPS[1][0], "subfinder")
 
     def test_useful_chain_is_a_subset_of_the_default(self):
@@ -52,10 +52,10 @@ class TestPlanPersistence(PlanCase):
         self.assertIn("subfinder", loaded["1"]["order"])
 
     def test_unknown_tools_are_dropped(self):
-        plan.save({"9": {"order": ["nope", "bfac"], "enabled": ["nope", "bfac"]}})
+        plan.save({"6": {"order": ["nope", "bfac"], "enabled": ["nope", "bfac"]}})
         loaded = plan.load()
-        self.assertEqual(loaded["9"]["enabled"], ["bfac"])
-        self.assertNotIn("nope", loaded["9"]["order"])
+        self.assertEqual(loaded["6"]["enabled"], ["bfac"])
+        self.assertNotIn("nope", loaded["6"]["order"])
 
     def test_reset_restores_the_default(self):
         plan.save({"1": {"order": [], "enabled": []}})
@@ -175,7 +175,7 @@ class TestWorkflowUnion(PlanCase):
         base.mkdir(parents=True)
         eng = Engagement.create("example.com", base, "ex", owner="local")
         built = workflow.build(eng)
-        js_round = next(r for r in built["rounds"] if r.get("phase") == 8)
+        js_round = next(r for r in built["rounds"] if r.get("phase") == 5)
         keys = [t["key"] for t in js_round["tools"]]
         self.assertIn("js-recon", keys)
         self.assertIn("gitleaks", keys)
@@ -196,14 +196,14 @@ class TestWorkflowUnion(PlanCase):
         self.assertEqual(len(phases), len(set(phases)), "a phase must own one round")
         self.assertEqual(sorted(phases), list(range(1, 15)), "every phase has a home")
         self.assertEqual([r["round"] for r in built["rounds"]], list(range(1, 15)))
-        # parameters are part of phase 7's round, not a round of their own
-        urls = next(r for r in built["rounds"] if r["phase"] == 7)
+        # parameters are part of the URL round (phase 4), not a round of their own
+        urls = next(r for r in built["rounds"] if r["phase"] == 4)
         self.assertIn("arjun", [t["key"] for t in urls["tools"]])
 
     def test_every_new_js_tool_has_a_single_tool_recipe(self):
         from reconx import plan, toollib
 
-        for key in plan.STEPS[8]:
+        for key in plan.STEPS[5]:
             with self.subTest(tool=key):
                 self.assertIn(key, toollib.TOOLS, "the Workflow card could not run it")
 
@@ -283,12 +283,12 @@ class TestPlanMatchesCode(unittest.TestCase):
         from reconx import plan
 
         # cheap/local before slow/network, discovery before its consumers
-        self.assertLess(plan.STEPS[13].index("dnsx"), plan.STEPS[13].index("subzy"))
-        self.assertLess(plan.STEPS[8].index("gitleaks"), plan.STEPS[8].index("js-recon"))
-        self.assertLess(plan.STEPS[8].index("trufflehog"), plan.STEPS[8].index("jsleak"))
-        self.assertLess(plan.STEPS[5].index("httpx"), plan.STEPS[5].index("gowitness"))
-        self.assertLess(plan.STEPS[11].index("naabu"), plan.STEPS[11].index("nmap"))
-        self.assertLess(plan.STEPS[7].index("katana"), plan.STEPS[7].index("arjun"))
+        self.assertLess(plan.STEPS[11].index("dnsx"), plan.STEPS[11].index("subzy"))
+        self.assertLess(plan.STEPS[5].index("gitleaks"), plan.STEPS[5].index("js-recon"))
+        self.assertLess(plan.STEPS[5].index("trufflehog"), plan.STEPS[5].index("jsleak"))
+        self.assertLess(plan.STEPS[3].index("httpx"), plan.STEPS[3].index("gowitness"))
+        self.assertLess(plan.STEPS[9].index("naabu"), plan.STEPS[9].index("nmap"))
+        self.assertLess(plan.STEPS[4].index("katana"), plan.STEPS[4].index("arjun"))
 
     def test_chained_phases_cannot_be_reordered(self):
         from reconx import plan
@@ -297,5 +297,143 @@ class TestPlanMatchesCode(unittest.TestCase):
             self.assertNotIn(number, plan.ORDERING_PHASES)
 
 
+class TestDispatchMatchesTheLabels(unittest.TestCase):
+    """The id is the execution position; a card must run the phase it names.
+
+    The phase functions kept their original numbers, so a remap that touches PHASES but
+    not DISPATCH silently runs infrastructure where the UI says "merge & alive".
+    """
+
+    EXPECTED = {
+        1: "phase1_passive", 2: "phase2_active", 3: "phase5_alive", 4: "phase7_urls",
+        5: "phase8_js", 6: "phase9_dirs", 7: "phase3_infra", 8: "phase4_origin",
+        9: "phase11_ports", 10: "phase12_vuln", 11: "phase13_takeover",
+        12: "phase10_source", 13: "phase6_vhost", 14: "phase14_attack",
+    }
+
+    def test_every_id_dispatches_the_named_phase(self):
+        from reconx import phases
+
+        self.assertEqual(sorted(phases.DISPATCH), list(range(1, 15)))
+        for number, function in self.EXPECTED.items():
+            with self.subTest(phase=number):
+                self.assertEqual(phases.DISPATCH[number].__name__, function)
+
+    def test_the_plan_and_the_dispatch_cover_the_same_ids(self):
+        from reconx import phases, plan
+
+        self.assertEqual(sorted(plan.STEPS), sorted(phases.DISPATCH))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLegacyPlanMigration(unittest.TestCase):
+    """Phase ids became their execution position; plans saved before that are keyed by
+    the old ids, and applying them verbatim hides whole rounds (old 6 = virtual hosts,
+    new 6 = directories: the only shared tool is ffuf)."""
+
+    OLD_DIRS = {"order": ["feroxbuster", "dirsearch", "bfac"], "enabled": ["feroxbuster", "bfac"]}
+    OLD_VHOST = {"order": ["ffuf", "hosthunter"], "enabled": ["ffuf", "hosthunter"]}
+
+    def test_old_ids_keep_their_tools_under_the_new_id(self):
+        from reconx import plan
+
+        out = plan.normalise({"9": self.OLD_DIRS, "6": self.OLD_VHOST})
+        self.assertEqual(out["6"]["enabled"], ["feroxbuster", "bfac"])   # dirs, was 9
+        self.assertEqual(out["13"]["enabled"], ["ffuf", "hosthunter"])   # vhosts, was 6
+
+    def test_a_schema_two_plan_moves_origin_ahead_of_ports(self):
+        from reconx import plan
+
+        out = plan.normalise({"plan_schema": 2,
+                              "8": {"order": ["naabu", "nmap"], "enabled": ["naabu", "nmap"]},
+                              "13": {"order": ["favirecon"], "enabled": ["favirecon"]}})
+        self.assertEqual(out["9"]["enabled"], ["naabu", "nmap"])          # ports, was 8
+        self.assertEqual(out["8"]["enabled"], ["favirecon"])              # origin, was 13
+
+    def test_a_schema_stamped_plan_is_not_migrated_again(self):
+        from reconx import plan
+
+        out = plan.normalise({"6": self.OLD_DIRS, "plan_schema": plan.LIVE_SCHEMA})
+        self.assertEqual(out["6"]["enabled"], ["feroxbuster", "bfac"])
+
+    def test_a_wrecked_phase_falls_back_to_defaults(self):
+        from reconx import plan
+
+        out = plan.normalise({"6": {"order": ["ffuf"], "enabled": []}})   # legacy, empty
+        self.assertGreater(len(out["6"]["enabled"]), 1)
+
+    def test_a_tool_list_from_another_phase_does_not_disarm_it(self):
+        from reconx import plan
+
+        out = plan.normalise({"6": {"order": ["subzy"], "enabled": ["subzy"]}})
+        self.assertIn("feroxbuster", out["6"]["enabled"])
+
+
+class TestSingleToolRuns(unittest.TestCase):
+    """Every Workflow card has a Run button: a tool without a recipe runs its phase with
+    only that tool enabled (Ctx.only), so order and artifacts stay the phase's."""
+
+    def test_phase_of_names_the_owning_phase(self):
+        from reconx import plan
+
+        self.assertEqual(plan.phase_of("naabu"), 9)
+        self.assertEqual(plan.phase_of("favirecon"), 8)
+        self.assertEqual(plan.phase_of("feroxbuster"), 6)
+        self.assertIsNone(plan.phase_of("not-a-tool"))
+
+    def test_ctx_only_runs_one_tool(self):
+        import tempfile
+        from pathlib import Path
+
+        from reconx.governor import PROFILES, Governor
+        from reconx.phases import Ctx
+        from reconx.runner import Runner
+        from reconx.state import Engagement
+
+        base = Path(tempfile.mkdtemp()) / "engagements"
+        eng = Engagement.create("x.example", base, "x")
+        gov = Governor(PROFILES["light"])
+        runner = Runner(gov, eng.logs, eng.artifacts, dry_run=True)
+        ctx = Ctx(eng=eng, runner=runner, gov=gov, phase=7, only="asnmap",
+                  opts={"caps": {}})
+        self.assertTrue(ctx.on("asnmap"))
+        self.assertFalse(ctx.on("dnsx"))
+        self.assertFalse(ctx.on("spk"))
+
+    def test_a_single_tool_run_says_what_it_skipped(self):
+        import tempfile
+        from pathlib import Path
+
+        from reconx import engine
+        from reconx.state import Engagement
+
+        base = Path(tempfile.mkdtemp()) / "engagements"
+        eng = Engagement.create("x.example", base, "x")
+        report = engine.run(eng, [7], profile="light", dry_run=True, only="asnmap",
+                            active=False)
+        result = report.results[0]
+        self.assertEqual(result["status"], "done")
+        notes = " ".join(result.get("notes") or [])
+        self.assertIn("not attempted", notes)
+        # a dry run invokes nothing, so there is no tool state to assert here —
+        # the live path is covered by the API test in test_sessions
+
+    def test_the_workflow_marks_every_installed_tool_runnable(self):
+        import inspect
+
+        from reconx import workflow
+
+        source = inspect.getsource(workflow._tool_rows)
+        self.assertIn('"runnable": bool(tool.available)', source)
+        self.assertIn('"recipe": bool(single)', source)
+
+    def test_the_cards_replace_the_caption_with_a_button(self):
+        from reconx import dashboard
+
+        page = dashboard.PAGE
+        self.assertNotIn("via phase '+(t.phase", page)
+        self.assertIn("with only this tool enabled", page)
+        self.assertIn("runTool(\\'recon\\',", page)
